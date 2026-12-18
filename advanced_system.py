@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import math
 import statistics
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -148,6 +149,13 @@ class AdvancedFeatureStore:
             );
             """
         )
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(advanced_opportunities)")}
+        for horizon in self.HORIZONS:
+            name = f"outcome_{horizon}m_verified"
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE advanced_opportunities ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_advanced_verified_calibration ON advanced_opportunities(strategy, regime, outcome_30m_verified, observed_at)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_advanced_pending ON advanced_opportunities(observed_at) WHERE resolved_at IS NULL")
         self.db.commit()
 
     def record_opportunity(
@@ -196,10 +204,15 @@ class AdvancedFeatureStore:
             )
         return int(cur.lastrowid)
 
-    def update_counterfactuals(self, current_prices: dict[str, float], *, now=None):
+    def update_counterfactuals(self, current_prices: dict[str, float], *, now=None,
+                               price_times=None):
+        """Observe only completed same-session prices within a three-minute horizon tolerance.
+
+        No missing horizon is filled from a later scan. Existing unverified
+        historical outcomes remain available for audit, not broker recovery.
+        """
         now = _utc_now(now)
-        if not current_prices:
-            return 0
+        eastern = ZoneInfo("America/New_York")
         rows = self.db.execute(
             """SELECT * FROM advanced_opportunities
                WHERE resolved_at IS NULL
@@ -209,40 +222,47 @@ class AdvancedFeatureStore:
         with self.db:
             for row in rows:
                 symbol = row["symbol"]
-                value = current_prices.get(symbol)
-                if not _finite(value) or float(value) <= 0:
-                    continue
                 observed = datetime.fromisoformat(row["observed_at"]).astimezone(timezone.utc)
                 elapsed = (now - observed).total_seconds() / 60.0
                 if elapsed < 0:
                     continue
-                price = float(value)
-                entry = float(row["price"])
-                move_pct = (price / entry - 1.0) * 100.0
-
-                favorable = max(float(row["max_favorable_60m_pct"] or 0.0), move_pct)
-                adverse = min(float(row["max_adverse_60m_pct"] or 0.0), move_pct)
-                updates = {
-                    "max_favorable_60m_pct": favorable,
-                    "max_adverse_60m_pct": adverse,
-                }
-                for horizon in self.HORIZONS:
-                    field = f"outcome_{horizon}m_pct"
-                    if elapsed >= horizon and row[field] is None:
-                        updates[field] = move_pct
-                if elapsed >= 60:
+                same_session = now.astimezone(eastern).date() == observed.astimezone(eastern).date()
+                updates = {}
+                if not same_session or elapsed > 63:
+                    # Stale/missing symbols and overnight rows must not
+                    # accumulate forever or receive an invented historical outcome.
                     updates["resolved_at"] = now.isoformat()
-
+                else:
+                    value = current_prices.get(symbol)
+                    price_at = (price_times or {}).get(symbol) if price_times is not None else now
+                    if _finite(value) and float(value) > 0 and price_at is not None:
+                        price_at = _utc_now(price_at)
+                        age = (now - price_at).total_seconds()
+                        offset = (price_at - observed).total_seconds() / 60.0
+                        if 0 <= age <= 180 and 0 <= offset <= 63 and price_at.astimezone(eastern).date() == observed.astimezone(eastern).date():
+                            move_pct = (float(value) / float(row["price"]) - 1.0) * 100.0
+                            if offset <= 60:
+                                updates["max_favorable_60m_pct"] = max(float(row["max_favorable_60m_pct"] or 0.0), move_pct)
+                                updates["max_adverse_60m_pct"] = min(float(row["max_adverse_60m_pct"] or 0.0), move_pct)
+                            for horizon in self.HORIZONS:
+                                field = f"outcome_{horizon}m_pct"
+                                if horizon <= offset <= horizon + 3 and row[field] is None:
+                                    updates[field] = move_pct
+                                    # Only a supplied market-data timestamp is verified.
+                                    updates[f"outcome_{horizon}m_verified"] = int(price_times is not None)
+                    if elapsed >= 63:
+                        updates["resolved_at"] = now.isoformat()
+                if not updates:
+                    continue
                 assignments = ", ".join(f"{key}=?" for key in updates)
-                values = list(updates.values()) + [row["id"]]
                 self.db.execute(
                     f"UPDATE advanced_opportunities SET {assignments} WHERE id=?",
-                    values,
+                    list(updates.values()) + [row["id"]],
                 )
                 updated += 1
         return updated
 
-    def calibration(self, strategy, regime, *, horizon=30, minimum=20, since=None):
+    def calibration(self, strategy, regime, *, horizon=30, minimum=20, since=None, verified_only=False):
         if horizon not in self.HORIZONS:
             raise ValueError("unsupported calibration horizon")
         field = f"outcome_{horizon}m_pct"
@@ -256,8 +276,9 @@ class AdvancedFeatureStore:
                   AND decision IN ('ADVANCED_PASS', 'ADVANCED_BLOCK')
                   AND {field} IS NOT NULL
                   AND (? IS NULL OR observed_at>=?)
+                  AND (?=0 OR outcome_{horizon}m_verified=1)
                 ORDER BY observed_at DESC LIMIT 5000""",
-            (strategy, regime, since, since),
+            (strategy, regime, since, since, int(verified_only)),
         ).fetchall()
         # Repeated scans of one stock a minute are not independent trials.
         # Take at most one per symbol per outcome horizon. Do not report the
@@ -492,21 +513,24 @@ class AdvancedOpportunityRouter:
     no longer has to be a dip/reversal setup to reach the quality gates.
     """
 
-    def __init__(self, *, minimum_signal_score=60, minimum_strategy_score=65, top_n=5, calibration_store=None):
+    def __init__(self, *, minimum_signal_score=60, minimum_strategy_score=65, top_n=5, calibration_store=None, verified_calibration=False):
         self.minimum_signal_score = int(minimum_signal_score)
         self.minimum_strategy_score = float(minimum_strategy_score)
         self.top_n = max(1, int(top_n))
         self.calibration_store = calibration_store
+        self.verified_calibration = verified_calibration
+        self.last_quality_rejections = {}
         self.ensemble = StrategyEnsemble()
 
-    def route(self, opportunities, bars_by_symbol, regime, catalysts=None):
+    def route(self, opportunities, bars_by_symbol, regime, catalysts=None, quality_check=None):
         catalysts = catalysts or {}
+        self.last_quality_rejections = {}
         routed = []
         evidence = {}
         if self.calibration_store is not None:
             for name in ("dip_reversal", "mean_reversion", "momentum",
                          "breakout", "trend_following", "catalyst"):
-                evidence[name] = self.calibration_store.calibration(name, regime.name)
+                evidence[name] = self.calibration_store.calibration(name, regime.name, verified_only=self.verified_calibration)
 
         def priority(vote):
             # Mature positive candidates first, then gather full-gate evidence
@@ -589,6 +613,11 @@ class AdvancedOpportunityRouter:
                 else:
                     reason = "no specialist nominated setup"
 
+                if ready and quality_check is not None:
+                    ready, quality_reason = quality_check(item, winner.name)
+                    if not ready:
+                        self.last_quality_rejections.setdefault(item.symbol, []).append(
+                            f"{winner.name}: {quality_reason}")
                 if ready:
                     eligible.append(
                         RoutedCandidate(
@@ -714,6 +743,7 @@ class AdvancedDecisionEngine:
         minimum_strategy_score=60.0,
         minimum_probability=0.50,
         minimum_expected_value_pct=0.0,
+        verified_calibration=False,
     ):
         self.store = store
         self.take_profit_pct = float(take_profit_pct)
@@ -721,6 +751,7 @@ class AdvancedDecisionEngine:
         self.minimum_strategy_score = float(minimum_strategy_score)
         self.minimum_probability = float(minimum_probability)
         self.minimum_expected_value_pct = float(minimum_expected_value_pct)
+        self.verified_calibration = verified_calibration
         self.ensemble = StrategyEnsemble()
 
     def evaluate(self, features, regime, portfolio_assessment, *, preferred_strategy=None,
@@ -730,7 +761,7 @@ class AdvancedDecisionEngine:
         # evaluated by the final gate. Supplemental news/technical features can
         # otherwise change the winner and apply another model's calibration.
         winner = next((v for v in votes if v.name == preferred_strategy), votes[0])
-        calibration = self.store.calibration(winner.name, regime.name)
+        calibration = self.store.calibration(winner.name, regime.name, verified_only=self.verified_calibration)
 
         # Conservative prior from deterministic strategy quality. Historical
         # calibration replaces it only after enough observations exist.
@@ -790,7 +821,7 @@ class AdvancedDecisionEngine:
             if allow_paper_recovery and not failures:
                 cutoff = (_utc_now(now) - timedelta(days=14)).isoformat()
                 recent = self.store.calibration(winner.name, regime.name, minimum=50,
-                                                since=cutoff)
+                                                since=cutoff, verified_only=self.verified_calibration)
                 recovery_probe = (
                     recent["sample"] >= 50
                     and recent["probability"] is not None
@@ -824,18 +855,31 @@ class AdvancedDecisionEngine:
 class ChampionChallengerLab:
     """Automatic nightly research that can promote only to SHADOW, never production."""
 
-    def __init__(self, store, *, minimum_sample=30):
+    def __init__(self, store, *, minimum_sample=30, verified_only=False):
         self.store = store
         self.minimum_sample = max(10, int(minimum_sample))
+        self.verified_only = verified_only
 
     def run(self, *, now=None):
         now = _utc_now(now)
         rows = self.store.db.execute(
-            """SELECT strategy, regime, outcome_30m_pct
+            """SELECT symbol, observed_at, strategy, regime, outcome_30m_pct
                FROM advanced_opportunities
                WHERE outcome_30m_pct IS NOT NULL
-               ORDER BY observed_at DESC LIMIT 5000"""
+                 AND (?=0 OR (outcome_30m_verified=1 AND decision IN ('ADVANCED_PASS','ADVANCED_BLOCK')))
+               ORDER BY observed_at DESC LIMIT 5000""", (int(self.verified_only),)
         ).fetchall()
+        # One strategy/regime/symbol sample per 30-minute horizon.
+        thinned, previous = [], {}
+        for row in rows:
+            key = (row["strategy"], row["regime"], row["symbol"])
+            observed = datetime.fromisoformat(row["observed_at"])
+            last = previous.get(key)
+            if last is not None and (last - observed).total_seconds() < 1800:
+                continue
+            thinned.append(row)
+            previous[key] = observed
+        rows = thinned
         all_outcomes = [
             float(row["outcome_30m_pct"])
             for row in rows

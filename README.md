@@ -205,3 +205,19 @@ router independently evaluates all eligible specialists and prioritizes
 calibrated positive candidates or under-sampled alternatives over losing
 strategies. This is a paper testing mechanism, not live authorisation or a
 promise of profitable entries.
+
+## Market-session quality improvements (December 18)
+
+The router evaluates the same existing strategy-specific technical rules before
+ranking, so a failing momentum nomination cannot prevent an independently
+eligible breakout from being considered. Technical plans are cached within each
+scan; selected candidates still face quote, market, technical, research,
+probability, expected-value, portfolio and execution gates.
+
+Counterfactual research now uses completed minute-bar timestamps, same-session
+observations, and a three-minute horizon tolerance. Missing or delayed outcomes
+remain missing, stale rows expire, and old unverified observations are retained
+but excluded from production calibration. The nightly shadow lab uses verified
+full-gate observations and thins repeated symbol/strategy/regime samples.
+The stricter recovery evidence requirement can delay paper orders; no actual
+order is forced and the paper-only lock and risk limits remain in place.

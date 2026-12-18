@@ -163,6 +163,7 @@ advanced_router = AdvancedOpportunityRouter(
     minimum_strategy_score=ADVANCED_MIN_STRATEGY_SCORE,
     top_n=SCOUT_TOP_N,
     calibration_store=advanced_store,
+    verified_calibration=True,
 )
 advanced_portfolio = PortfolioRiskModel(
     max_sector_positions=PORTFOLIO_MAX_SECTOR_POSITIONS,
@@ -175,10 +176,12 @@ advanced_engine = AdvancedDecisionEngine(
     minimum_strategy_score=ADVANCED_MIN_STRATEGY_SCORE,
     minimum_probability=ADVANCED_MIN_PROBABILITY,
     minimum_expected_value_pct=ADVANCED_MIN_EV_PCT,
+    verified_calibration=True,
 )
 research_lab = ChampionChallengerLab(
     advanced_store,
     minimum_sample=CHALLENGER_MIN_SAMPLE,
+    verified_only=True,
 )
 _clock_degraded = False
 _verified_open_until = None
@@ -397,7 +400,13 @@ def run_cycle():
             for symbol, bars in bars_by_symbol.items()
             if bars is not None and not bars.empty
         }
-        resolved_updates = advanced_store.update_counterfactuals(current_prices)
+        price_times = {
+            symbol: bars.index[-1].to_pydatetime() + timedelta(minutes=1)
+            for symbol, bars in bars_by_symbol.items()
+            if symbol in current_prices and isinstance(bars.index, pd.DatetimeIndex)
+            and bars.index.tz is not None
+        }
+        resolved_updates = advanced_store.update_counterfactuals(current_prices, price_times=price_times)
         print(
             f"[ADVANCED REGIME] {advanced_regime.name} trend={advanced_regime.trend} "
             f"vol={advanced_regime.volatility} breadth={advanced_regime.breadth:.2f} "
@@ -451,10 +460,36 @@ def run_cycle():
             catalyst_map = {}
 
     ranked = scout.rank({s: b for s, b in bars_by_symbol.items() if s in SYMBOLS and s not in pos})
+    plan_cache = {}
+    def technical_plan(item):
+        if item.symbol not in plan_cache:
+            plan_cache[item.symbol] = build_technical_plan(
+                bars_by_symbol[item.symbol],
+                take_profit_pct=TAKE_PROFIT_PCT,
+                stop_loss_pct=STOP_LOSS_PCT,
+                min_volume_ratio=MIN_RELATIVE_VOLUME,
+                min_reward_risk=MIN_REWARD_RISK,
+                max_atr_pct=MAX_ATR_PCT,
+            )
+        return plan_cache[item.symbol]
+
+    def precheck(item, strategy):
+        try:
+            plan = technical_plan(item)
+        except (ValueError, TypeError) as exc:
+            return False, "technical plan unavailable: " + str(exc)
+        return strategy_quality_decision(
+            strategy, item, plan, min_volume_ratio=MIN_RELATIVE_VOLUME,
+            max_atr_pct=MAX_ATR_PCT,
+        )
+
     if ADVANCED_SYSTEM_ENABLED:
         routed = advanced_router.route(
-            ranked, bars_by_symbol, advanced_regime, catalysts=catalyst_map
+            ranked, bars_by_symbol, advanced_regime, catalysts=catalyst_map,
+            quality_check=precheck,
         )
+        rejected_count = len(advanced_router.last_quality_rejections)
+        print(f"[ROUTER QUALITY] {len(routed)} ranked candidates; {rejected_count} symbols with rejected specialist nominations")
         candidates = [candidate.opportunity for candidate in routed]
         routed_strategy = {
             candidate.opportunity.symbol: candidate.strategy for candidate in routed
@@ -465,7 +500,9 @@ def run_cycle():
     selected = {item.symbol for item in candidates}
     for item in ranked:
         if item.symbol not in selected:
-            if item.price > item.trigger_price:
+            if ADVANCED_SYSTEM_ENABLED and item.symbol in advanced_router.last_quality_rejections:
+                reason = "router quality: " + "; ".join(advanced_router.last_quality_rejections[item.symbol])
+            elif item.price > item.trigger_price:
                 reason = 'dip threshold not met'
             elif not item.reversal_confirmed:
                 reason = 'dip still falling; reversal not confirmed'
@@ -573,14 +610,7 @@ def run_cycle():
                                  decision='REJECT', rejection_reason='market regime: ' + regime.reason)
             continue
         try:
-            plan = build_technical_plan(
-                bars_by_symbol[item.symbol],
-                take_profit_pct=TAKE_PROFIT_PCT,
-                stop_loss_pct=STOP_LOSS_PCT,
-                min_volume_ratio=MIN_RELATIVE_VOLUME,
-                min_reward_risk=MIN_REWARD_RISK,
-                max_atr_pct=MAX_ATR_PCT,
-            )
+            plan = technical_plan(item)
         except (ValueError, TypeError) as exc:
             journal.record_cycle(symbol=item.symbol, current_price=item.price,
                                  market_data=bar_data(bars_by_symbol[item.symbol]), signal=item.signal,
@@ -809,6 +839,7 @@ def run():
         f'max_corr={PORTFOLIO_MAX_CORRELATION:.2f}; '
         f'challenger_min_n={CHALLENGER_MIN_SAMPLE}'
     )
+    print('[RESEARCH QUALITY] verified same-session horizon timestamps; legacy outcomes retained but excluded from production calibration')
     print('[PAPER RECOVERY] enabled: fresh positive calibration, flat portfolio, $5 cap, one durable entry attempt per session; normal risk limits retained')
     print('[AGENT TEAM] Scout, Market Regime, Technical Quality Gate, Multi-Timeframe Intraday Context, Daily Technical Intelligence, SEC Fundamental Scanner, Quant Screen, Strategy Ensemble, Probability Calibration, Meta Decision, Portfolio Correlation Risk, Counterfactual Tracker, Champion-Challenger Lab, Trusted Research, Execution, Risk, Exit, Performance, After-Hours Research, Data Quality, Guardian, Research Validation')
     last_summary_date = last_after_hours_date = None

@@ -94,12 +94,12 @@ class AdvancedSystemTests(unittest.TestCase):
         row = self.journal.connection.execute(
             "SELECT * FROM advanced_opportunities WHERE id=?", (row_id,)
         ).fetchone()
-        self.assertAlmostEqual(row["outcome_5m_pct"], 1.0)
-        self.assertAlmostEqual(row["outcome_15m_pct"], 1.0)
+        self.assertIsNone(row["outcome_5m_pct"])
+        self.assertIsNone(row["outcome_15m_pct"])
         self.assertAlmostEqual(row["outcome_30m_pct"], 1.0)
         self.assertIsNone(row["outcome_60m_pct"])
         self.store.update_counterfactuals(
-            {"AMD": 99.0}, now=observed + timedelta(minutes=61)
+            {"AMD": 99.0}, now=observed + timedelta(minutes=60)
         )
         row = self.journal.connection.execute(
             "SELECT * FROM advanced_opportunities WHERE id=?", (row_id,)
@@ -107,6 +107,9 @@ class AdvancedSystemTests(unittest.TestCase):
         self.assertAlmostEqual(row["outcome_60m_pct"], -1.0)
         self.assertAlmostEqual(row["max_favorable_60m_pct"], 1.0)
         self.assertAlmostEqual(row["max_adverse_60m_pct"], -1.0)
+        self.assertIsNone(row["resolved_at"])
+        self.store.update_counterfactuals({}, now=observed + timedelta(minutes=64))
+        row = self.journal.connection.execute("SELECT * FROM advanced_opportunities WHERE id=?", (row_id,)).fetchone()
         self.assertIsNotNone(row["resolved_at"])
 
     def test_calibration_uses_observed_history_after_minimum_sample(self):
@@ -312,3 +315,4 @@ class AdvancedSystemTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

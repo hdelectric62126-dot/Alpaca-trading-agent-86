@@ -68,6 +68,15 @@ class RecoveryTests(unittest.TestCase):
         self.assertGreater(result.expected_value_pct, 0)
         self.assertTrue(self.store.rolling_trade_health()["negative"])
 
+    def test_production_recovery_requires_timestamp_verified_observations(self):
+        self.engine.verified_calibration = True
+        self.sample(50, 0.6)
+        self.assertFalse(self.decision().allowed)
+        self.journal.connection.execute(
+            "UPDATE advanced_opportunities SET outcome_30m_verified=1")
+        self.journal.connection.commit()
+        self.assertTrue(self.decision().recovery_probe)
+
     def test_stale_or_insufficient_sample_cannot_unlock(self):
         self.sample(70, 0.6, age_days=30)
         self.sample(49, 0.6)
