@@ -162,6 +162,7 @@ advanced_router = AdvancedOpportunityRouter(
     minimum_signal_score=MIN_SIGNAL_SCORE,
     minimum_strategy_score=ADVANCED_MIN_STRATEGY_SCORE,
     top_n=SCOUT_TOP_N,
+    calibration_store=advanced_store,
 )
 advanced_portfolio = PortfolioRiskModel(
     max_sector_positions=PORTFOLIO_MAX_SECTOR_POSITIONS,
@@ -681,6 +682,7 @@ def run_cycle():
             meta = advanced_engine.evaluate(
                 features, advanced_regime, portfolio_assessment,
                 preferred_strategy=pre_strategy,
+                allow_paper_recovery=PAPER_ONLY and not pos and quote is not None and quote.available,
             )
             vote_text = ",".join(
                 f"{vote.name}:{vote.score:.0f}" for vote in meta.votes[:3]
@@ -717,8 +719,16 @@ def run_cycle():
         else:
             meta = None
 
+        recovery_probe = meta is not None and meta.recovery_probe
+        # Count durable broker intents, not fills, so a restart, rejection or
+        # ambiguous submission cannot permit a second recovery attempt that day.
+        entry_cap = min(MAX_DAILY_ENTRIES, 1) if recovery_probe else MAX_DAILY_ENTRIES
         block = execution.entry_block(item.symbol, cooldown_minutes=ENTRY_COOLDOWN_MINUTES,
-                                      daily_entries=MAX_DAILY_ENTRIES)
+                                      daily_entries=entry_cap)
+        if recovery_probe and pos:
+            block = "paper recovery requires a flat portfolio"
+        if recovery_probe and block:
+            print(f"[PAPER RECOVERY] {item.symbol} BLOCK: {block}")
         risk = risk_agent.assess(score=item.signal.score, positions=pos, daily_pnl=pnl,
                                  stop_loss_pct=STOP_LOSS_PCT)
         if block or not risk.approved:
@@ -745,8 +755,12 @@ def run_cycle():
             rationale_parts.append("trusted_research=passed")
         if quote is not None and quote.available:
             rationale_parts.append(f"spread_bps={quote.spread_bps:.2f}")
+        notional = min(risk.notional, 5.0) if recovery_probe else risk.notional
+        if recovery_probe:
+            rationale_parts.append("paper_recovery_probe=true")
+            print(f"[PAPER RECOVERY] {item.symbol} approved bounded probe notional=${notional:.2f}")
         order, notional = submit_buy(
-            item.symbol, item.price, risk.notional, item.signal.score,
+            item.symbol, item.price, notional, item.signal.score,
             rationale="; ".join(rationale_parts),
             reference_price=quote.ask if quote is not None and quote.available else item.price,
         )
@@ -795,6 +809,7 @@ def run():
         f'max_corr={PORTFOLIO_MAX_CORRELATION:.2f}; '
         f'challenger_min_n={CHALLENGER_MIN_SAMPLE}'
     )
+    print('[PAPER RECOVERY] enabled: fresh positive calibration, flat portfolio, $5 cap, one durable entry attempt per session; normal risk limits retained')
     print('[AGENT TEAM] Scout, Market Regime, Technical Quality Gate, Multi-Timeframe Intraday Context, Daily Technical Intelligence, SEC Fundamental Scanner, Quant Screen, Strategy Ensemble, Probability Calibration, Meta Decision, Portfolio Correlation Risk, Counterfactual Tracker, Champion-Challenger Lab, Trusted Research, Execution, Risk, Exit, Performance, After-Hours Research, Data Quality, Guardian, Research Validation')
     last_summary_date = last_after_hours_date = None
     while True:
@@ -827,3 +842,4 @@ def run():
 
 if __name__ == '__main__':
     run()
+

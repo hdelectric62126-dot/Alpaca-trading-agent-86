@@ -188,3 +188,20 @@ python report.py --days 30
 ```
 
 <!-- Railway deployment resync: 2026-09-30 after account MFA reset. No trading logic changed. -->
+
+
+## Bounded paper recovery (December 18)
+
+The historical loss gate blocks ordinary entries when the last 20–50 verified
+closed paper trades have non-positive expectancy. Previously this could prevent
+any new evidence indefinitely. The paper-only runtime now permits a separately
+labeled recovery probe only when all normal entry checks pass, the portfolio is
+flat, a fresh quote is available, and at least 50 full-gate, thinned observations
+from the last 14 days support positive probability/expected return after modeled
+costs. The probe is capped at $5 and one durable entry attempt per New York
+session (including rejected or unresolved attempts). Loss, exposure, cooldown,
+guardian and exit safeguards remain active; past losses are retained. The
+router independently evaluates all eligible specialists and prioritizes
+calibrated positive candidates or under-sampled alternatives over losing
+strategies. This is a paper testing mechanism, not live authorisation or a
+promise of profitable entries.

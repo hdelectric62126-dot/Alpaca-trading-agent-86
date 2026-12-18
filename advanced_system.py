@@ -92,6 +92,7 @@ class MetaDecision:
     portfolio_reason: str
     reason: str
     votes: tuple[StrategyVote, ...]
+    recovery_probe: bool = False
 
 
 class AdvancedFeatureStore:
@@ -241,7 +242,7 @@ class AdvancedFeatureStore:
                 updated += 1
         return updated
 
-    def calibration(self, strategy, regime, *, horizon=30, minimum=20):
+    def calibration(self, strategy, regime, *, horizon=30, minimum=20, since=None):
         if horizon not in self.HORIZONS:
             raise ValueError("unsupported calibration horizon")
         field = f"outcome_{horizon}m_pct"
@@ -254,8 +255,9 @@ class AdvancedFeatureStore:
                 WHERE strategy=? AND regime=?
                   AND decision IN ('ADVANCED_PASS', 'ADVANCED_BLOCK')
                   AND {field} IS NOT NULL
+                  AND (? IS NULL OR observed_at>=?)
                 ORDER BY observed_at DESC LIMIT 5000""",
-            (strategy, regime),
+            (strategy, regime, since, since),
         ).fetchall()
         # Repeated scans of one stock a minute are not independent trials.
         # Take at most one per symbol per outcome horizon. Do not report the
@@ -490,15 +492,35 @@ class AdvancedOpportunityRouter:
     no longer has to be a dip/reversal setup to reach the quality gates.
     """
 
-    def __init__(self, *, minimum_signal_score=60, minimum_strategy_score=65, top_n=5):
+    def __init__(self, *, minimum_signal_score=60, minimum_strategy_score=65, top_n=5, calibration_store=None):
         self.minimum_signal_score = int(minimum_signal_score)
         self.minimum_strategy_score = float(minimum_strategy_score)
         self.top_n = max(1, int(top_n))
+        self.calibration_store = calibration_store
         self.ensemble = StrategyEnsemble()
 
     def route(self, opportunities, bars_by_symbol, regime, catalysts=None):
         catalysts = catalysts or {}
         routed = []
+        evidence = {}
+        if self.calibration_store is not None:
+            for name in ("dip_reversal", "mean_reversion", "momentum",
+                         "breakout", "trend_following", "catalyst"):
+                evidence[name] = self.calibration_store.calibration(name, regime.name)
+
+        def priority(vote):
+            # Mature positive candidates first, then gather full-gate evidence
+            # for under-sampled alternatives, rather than starving them forever.
+            calibration = evidence.get(vote.name)
+            if calibration is None:
+                return (1, 0, vote.score)
+            probability = calibration["probability"]
+            expectancy = calibration["expectancy_pct"]
+            if probability is None or expectancy is None:
+                return (1, -calibration["sample"], vote.score)
+            return (2 if probability >= 0.50 and expectancy > 0 else 0,
+                    expectancy, vote.score)
+
         for item in opportunities:
             bars = bars_by_symbol.get(item.symbol)
             if bars is None or len(bars) < 20:
@@ -518,67 +540,71 @@ class AdvancedOpportunityRouter:
                 }
             )
             votes = self.ensemble.vote(features)
-            winner = votes[0]
             signal_ok = item.signal.score >= self.minimum_signal_score
-            strategy_ok = winner.score >= self.minimum_strategy_score
             above_vwap = item.signal.price_vs_vwap_pct >= 0
             positive_momentum = item.signal.momentum_pct > 0
             rvol = item.signal.volume_ratio
             above_mean = latest >= float(closes.tail(20).mean())
             near_breakout = latest >= prior_high * 0.999
 
-            ready = False
-            reason = ""
-            if winner.name in {"dip_reversal", "mean_reversion"}:
-                ready = item.entry_ready and signal_ok and strategy_ok
-                reason = "reversal specialist nominated setup"
-            elif winner.name == "momentum":
-                ready = (
-                    signal_ok and strategy_ok and positive_momentum
-                    and above_vwap and rvol >= 1.2 and latest_green
-                )
-                reason = "momentum specialist nominated setup"
-            elif winner.name == "breakout":
-                ready = (
-                    signal_ok and strategy_ok and near_breakout
-                    and rvol >= 1.2 and latest_green
-                )
-                reason = "breakout specialist nominated setup"
-            elif winner.name == "trend_following":
-                ready = (
-                    signal_ok and strategy_ok and above_mean
-                    and above_vwap and positive_momentum and latest_green
-                )
-                reason = "trend specialist nominated setup"
-            elif winner.name == "catalyst":
-                news_count = int(features.get("news_count", 0) or 0)
-                catalyst_risky = bool(features.get("catalyst_risky", False))
-                ready = (
-                    news_count > 0
-                    and not catalyst_risky
-                    and item.signal.score >= max(40, self.minimum_signal_score - 20)
-                    and strategy_ok
-                    and above_vwap
-                    and latest_green
-                    and rvol >= 1.0
-                )
-                reason = "catalyst specialist nominated setup from fresh watchlist news"
-            else:
-                reason = "no specialist nominated setup"
-
-            if ready:
-                routed.append(
-                    RoutedCandidate(
-                        opportunity=item,
-                        strategy=winner.name,
-                        strategy_score=winner.score,
-                        reason=reason,
+            eligible = []
+            for winner in votes:
+                strategy_ok = winner.score >= self.minimum_strategy_score
+                ready = False
+                reason = ""
+                if winner.name in {"dip_reversal", "mean_reversion"}:
+                    ready = item.entry_ready and signal_ok and strategy_ok
+                    reason = "reversal specialist nominated setup"
+                elif winner.name == "momentum":
+                    ready = (
+                        signal_ok and strategy_ok and positive_momentum
+                        and above_vwap and rvol >= 1.2 and latest_green
                     )
-                )
+                    reason = "momentum specialist nominated setup"
+                elif winner.name == "breakout":
+                    ready = (
+                        signal_ok and strategy_ok and near_breakout
+                        and rvol >= 1.2 and latest_green
+                    )
+                    reason = "breakout specialist nominated setup"
+                elif winner.name == "trend_following":
+                    ready = (
+                        signal_ok and strategy_ok and above_mean
+                        and above_vwap and positive_momentum and latest_green
+                    )
+                    reason = "trend specialist nominated setup"
+                elif winner.name == "catalyst":
+                    news_count = int(features.get("news_count", 0) or 0)
+                    catalyst_risky = bool(features.get("catalyst_risky", False))
+                    ready = (
+                        news_count > 0
+                        and not catalyst_risky
+                        and item.signal.score >= max(40, self.minimum_signal_score - 20)
+                        and strategy_ok
+                        and above_vwap
+                        and latest_green
+                        and rvol >= 1.0
+                    )
+                    reason = "catalyst specialist nominated setup from fresh watchlist news"
+                else:
+                    reason = "no specialist nominated setup"
+
+                if ready:
+                    eligible.append(
+                        RoutedCandidate(
+                            opportunity=item,
+                            strategy=winner.name,
+                            strategy_score=winner.score,
+                            reason=reason,
+                        )
+                    )
+            if eligible:
+                routed.append(max(eligible, key=lambda c: priority(
+                    StrategyVote(c.strategy, c.strategy_score, c.reason))))
 
         routed.sort(
             key=lambda candidate: (
-                candidate.strategy_score,
+                priority(StrategyVote(candidate.strategy, candidate.strategy_score, candidate.reason)),
                 candidate.opportunity.signal.score,
                 candidate.opportunity.signal.volume_ratio,
             ),
@@ -697,7 +723,8 @@ class AdvancedDecisionEngine:
         self.minimum_expected_value_pct = float(minimum_expected_value_pct)
         self.ensemble = StrategyEnsemble()
 
-    def evaluate(self, features, regime, portfolio_assessment, *, preferred_strategy=None):
+    def evaluate(self, features, regime, portfolio_assessment, *, preferred_strategy=None,
+                 allow_paper_recovery=False, now=None):
         votes = self.ensemble.vote(features)
         # The specialist nominated by the router must remain the specialist
         # evaluated by the final gate. Supplemental news/technical features can
@@ -755,10 +782,30 @@ class AdvancedDecisionEngine:
             failures.append(portfolio_reason)
 
         health = self.store.rolling_trade_health()
+        recovery_probe = False
         if health["negative"]:
-            failures.append(
-                f"rolling live-paper expectancy is non-positive across {health['sample']} closed trades"
-            )
+            # Historical losses continue to prohibit normal entries. In the
+            # paper-only runtime a bounded recovery probe may collect new verified
+            # evidence, but only after all ordinary gates and fresh calibration pass.
+            if allow_paper_recovery and not failures:
+                cutoff = (_utc_now(now) - timedelta(days=14)).isoformat()
+                recent = self.store.calibration(winner.name, regime.name, minimum=50,
+                                                since=cutoff)
+                recovery_probe = (
+                    recent["sample"] >= 50
+                    and recent["probability"] is not None
+                    and recent["probability"] >= self.minimum_probability
+                    and recent["expectancy_pct"] is not None
+                    and recent["expectancy_pct"] > cost_pct
+                    and (recent["probability"] * self.take_profit_pct * 100.0
+                         - (1.0 - recent["probability"]) * self.stop_loss_pct * 100.0
+                         - cost_pct) > self.minimum_expected_value_pct
+                )
+            if not recovery_probe:
+                failures.append(
+                    f"rolling live-paper expectancy is non-positive across {health['sample']} closed trades; "
+                    "recovery requires fresh positive calibration and all ordinary entry gates"
+                )
 
         return MetaDecision(
             allowed=not failures,
@@ -768,8 +815,9 @@ class AdvancedDecisionEngine:
             expected_value_pct=expected_value_pct,
             calibration_sample=int(calibration["sample"]),
             portfolio_reason=portfolio_reason,
-            reason="advanced meta-decision passed" if not failures else "; ".join(failures),
+            reason=("bounded paper recovery candidate" if recovery_probe else "advanced meta-decision passed") if not failures else "; ".join(failures),
             votes=votes,
+            recovery_probe=recovery_probe,
         )
 
 
@@ -963,3 +1011,4 @@ def build_feature_vector(
         if isinstance(value, float) and not math.isfinite(value):
             features[key] = None
     return features
+
