@@ -1,6 +1,8 @@
 import os
 import time
 import math
+from dataclasses import replace
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
@@ -31,6 +33,8 @@ from research_gate import ResearchGate
 from decision_intelligence import DecisionIntelligenceAgent
 from intraday_intelligence import IntradayContextAgent
 from quote_intelligence import LevelOneQuoteAgent
+from market_sessions import ExtendedSessionCalendar, asset_eligible, day_start
+from universe import DEFAULT_UNIVERSE, liquid_watchlist
 from advanced_system import (
     AdvancedDecisionEngine,
     AdvancedFeatureStore,
@@ -55,8 +59,10 @@ SECRET_KEY = os.environ["APCA_API_SECRET_KEY"]
 
 # Trading configuration
 SYMBOLS = [s.strip().upper() for s in os.getenv(
-    "SYMBOLS", "AMD,TSM,TSLA,NVDA,AAPL,MSFT,AMZN,META,GOOGL,AVGO,JPM,BAC,XOM,CVX,LLY,UNH,CAT,GE,WMT,COST"
+    "SYMBOLS", ",".join(DEFAULT_UNIVERSE)
 ).split(",") if s.strip()]
+EXTENDED_HOURS_ENABLED = os.getenv("EXTENDED_HOURS_ENABLED", "true").lower() == "true"
+RESEARCH_CORE = ("AMD", "TSM", "TSLA", "NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "AVGO", "JPM", "BAC", "XOM", "CVX", "LLY", "UNH", "CAT", "GE", "WMT", "COST")
 MARKET_BENCHMARKS = tuple(s.strip().upper() for s in os.getenv("MARKET_BENCHMARKS", "SPY,QQQ").split(",") if s.strip())
 LOOKBACK_MINUTES = int(os.getenv("LOOKBACK_MINUTES", "30"))
 ENTRY_DIP_PCT = float(os.getenv("ENTRY_DIP_PCT", "0.35")) / 100.0
@@ -121,6 +127,7 @@ trading = TradingClient(API_KEY, SECRET_KEY, paper=True)
 data = StockHistoricalDataClient(API_KEY, SECRET_KEY)
 journal = TradeJournal()
 execution = PaperExecution(trading, journal)
+session_calendar = ExtendedSessionCalendar(trading)
 guardian = GuardianAgent(journal.connection)
 market_data_agent = MarketDataAgent(data, lookback=LOOKBACK_MINUTES, max_age_seconds=MAX_BAR_AGE_SECONDS)
 scout = MarketScout(ENTRY_DIP_PCT, MIN_SIGNAL_SCORE, SCOUT_TOP_N)
@@ -277,7 +284,12 @@ def historical_hour_bars(symbol):
 def run_after_hours_learning():
     print("[AFTER HOURS] Market closed; starting knowledge-only historical research.")
     bars_by_symbol = {}
-    for symbol in SYMBOLS:
+    # Keep the heavyweight historical run bounded; the live scanner ranks the expanded universe.
+    pool = SYMBOLS or list(RESEARCH_CORE)
+    offset = (datetime.now(timezone.utc).date().toordinal() * 20) % len(pool)
+    research_symbols = (pool[offset:] + pool[:offset])[:20]
+    print(f'[CLOSED RESEARCH] rotating {len(research_symbols)} of {len(pool)} symbols')
+    for symbol in research_symbols:
         try:
             bars = historical_hour_bars(symbol)
             if bars is not None and not bars.empty:
@@ -297,22 +309,76 @@ def run_after_hours_learning():
         ChampionChallengerLab.log_summary(lab_report)
 
 
-def submit_buy(symbol, price, notional, score=0, rationale=None, reference_price=None):
+def extended_limit_price(quote, side):
+    # Do not exceed the observed ask or undercut the bid; sub-penny prices use four decimals.
+    value = Decimal(str(quote.ask if side == 'buy' else quote.bid))
+    step = Decimal('0.01') if value >= 1 else Decimal('0.0001')
+    return float(value.quantize(step, rounding=ROUND_DOWN if side == 'buy' else ROUND_UP))
+
+
+def extended_quote_valid(quote, session, *, entry=True):
+    if quote is None or not quote.available or not session.contains(quote.timestamp):
+        return False
+    now = datetime.now(timezone.utc)
+    if not session.contains(now) or not 0 <= (now - quote.timestamp).total_seconds() <= min(MAX_QUOTE_AGE_SECONDS, 60):
+        return False
+    if quote.feed not in ({'boats'} if session.name == 'overnight' else {'sip', 'iex'}):
+        return False
+    if entry and (quote.spread_bps is None or quote.spread_bps > MAX_SPREAD_BPS or (session.end - now).total_seconds() < 120):
+        return False
+    return True
+
+
+def extended_asset_ok(symbol, session):
+    try:
+        # Raw response retains overnight_tradable/halted fields absent on older SDK models.
+        return asset_eligible(trading.get(f'/assets/{symbol}'), session)
+    except Exception as exc:
+        print(f'[EXTENDED ASSET] {symbol}: eligibility unavailable {type(exc).__name__}')
+        return False
+
+
+def extended_quote_agent(session):
+    return (LevelOneQuoteAgent(data, max_age_seconds=min(MAX_QUOTE_AGE_SECONDS, 60),
+                               feed=DataFeed.BOATS, fallback_feed=None)
+            if session.name == 'overnight' else quote_agent)
+
+
+def submit_buy(symbol, price, notional, score=0, rationale=None, reference_price=None, *, session=None, quote=None):
     notional = float(notional)
     if not math.isfinite(notional) or not 1 <= notional <= MAX_TRADE_NOTIONAL:
         raise ValueError('Buy notional is outside configured limits')
-    order = execution.submit(symbol, 'buy', score=score, notional=round(notional, 2),
-                             reference_price=reference_price or price, rationale=rationale)
+    if session is not None:
+        if notional > 5.0:
+            raise ValueError('extended paper entry exceeds $5 cap')
+        if not extended_quote_valid(quote, session) or not extended_asset_ok(symbol, session):
+            raise ValueError('extended entry eligibility or executable quote not verified')
+        limit = extended_limit_price(quote, 'buy')
+        qty = float((Decimal(str(notional)) / Decimal(str(limit))).quantize(Decimal('0.000000001'), rounding=ROUND_DOWN))
+        if qty <= 0:
+            raise ValueError('extended fractional quantity below minimum')
+        order = execution.submit(symbol, 'buy', score=score, quantity=qty, limit_price=limit,
+                                 extended_hours=True, reference_price=quote.ask, rationale=f'{session.name}; {rationale or ""}')
+    else:
+        order = execution.submit(symbol, 'buy', score=score, notional=round(notional, 2),
+                                 reference_price=reference_price or price, rationale=rationale)
     print(f"[PAPER BUY SUBMITTED] {symbol} ${notional:.2f} order={order.id}")
     return order, notional
 
 
-def submit_sell(symbol, qty, reason, entry_price, reference_price=None):
+def submit_sell(symbol, qty, reason, entry_price, reference_price=None, *, session=None, quote=None):
     qty = float(qty)
     if not math.isfinite(qty) or qty <= 0:
         raise ValueError('Sell quantity must be finite and positive')
-    order = execution.submit(symbol, 'sell', quantity=qty, entry_price=entry_price,
-                             reference_price=reference_price, rationale=reason)
+    if session is not None:
+        if not extended_quote_valid(quote, session, entry=False) or not extended_asset_ok(symbol, session):
+            raise ValueError('extended exit eligibility or executable quote not verified')
+        order = execution.submit(symbol, 'sell', quantity=qty, entry_price=entry_price,
+                                 limit_price=extended_limit_price(quote, 'sell'), extended_hours=True,
+                                 reference_price=quote.bid, rationale=f'{session.name}; {reason}')
+    else:
+        order = execution.submit(symbol, 'sell', quantity=qty, entry_price=entry_price,
+                                 reference_price=reference_price, rationale=reason)
     print(f"[PAPER SELL SUBMITTED] {symbol} qty={qty} reason={reason} order={order.id}")
     return order
 
@@ -335,9 +401,10 @@ def daily_summary():
     PerformanceAgent.log_summary(performance_agent.analyze(PERFORMANCE_DAYS))
 
 
-def manage_positions(pos, bars_by_symbol, orders):
+def manage_positions(pos, bars_by_symbol, orders, *, session=None):
     pending_symbols = {row['symbol'] for row in execution.pending()}
     healthy = True
+    exit_quotes = extended_quote_agent(session).fetch(list(pos)) if session is not None and pos else {}
     for symbol, position in pos.items():
         try:
             bars = bars_by_symbol.get(symbol)
@@ -359,7 +426,8 @@ def manage_positions(pos, bars_by_symbol, orders):
             decision = exit_agent.decide(symbol, entry, bars, entry_identity=identity)
             if decision.action == 'SELL':
                 order = submit_sell(symbol, qty, decision.reason, entry,
-                                    reference_price=float(bars['close'].iloc[-1]))
+                                    reference_price=float(bars['close'].iloc[-1]),
+                                    **({"session": session, "quote": exit_quotes.get(symbol)} if session else {}))
                 journal.record_cycle(symbol=symbol, current_price=float(bars['close'].iloc[-1]),
                                      market_data=bar_data(bars), decision='SELL', order=order)
             else:
@@ -384,16 +452,54 @@ def run_cycle():
         guardian.record_success('reconciliation')
     else:
         guardian.record_failure('reconciliation')
+    if EXTENDED_HOURS_ENABLED:
+        execution.cancel_stale_extended()
     market_state = market_is_open()
-    if market_state is not True:
+    session = None
+    if market_state is False and EXTENDED_HOURS_ENABLED and not _clock_degraded:
+        try:
+            session = session_calendar.resolve(datetime.now(timezone.utc))
+        except Exception as exc:
+            print(f'[SESSION] extended calendar unavailable: {type(exc).__name__}; orders paused')
+            return False
+    if market_state is not True and session is None:
         return market_state
+    if session is not None:
+        print(f'[EXTENDED SESSION] {session.name} trade_date={session.trade_date} paper-only')
+        publish_runtime(journal.path, market=dict(is_open=True, regular_open=False, session=session.name,
+                        next_close=session.end.isoformat(), observed_at=datetime.now(timezone.utc).isoformat()))
     pos = positions()
     orders = open_orders()
-    snapshot = market_data_agent.fetch([*pos, *SYMBOLS, *MARKET_BENCHMARKS], held_symbols=pos)
+    scan_symbols = [*pos, *SYMBOLS, *MARKET_BENCHMARKS]
+    if session is None:
+        snapshot = market_data_agent.fetch(scan_symbols, held_symbols=pos)
+    else:
+        # BOATS historical bars must be genuinely current. Free/delayed data never qualifies an order.
+        # Premarket/postmarket use verified SIP where available and then fresh IEX.
+        feed = DataFeed.BOATS if session.name == 'overnight' else DataFeed.IEX
+        if session.name == 'overnight':
+            # Probe entitlement/freshness with a tiny request before spending bandwidth on 144 symbols.
+            probe = market_data_agent.fetch([*pos, *MARKET_BENCHMARKS], held_symbols=pos, session=session, feed=feed)
+            snapshot = (market_data_agent.fetch(scan_symbols, held_symbols=pos, session=session, feed=feed)
+                        if probe.bars else probe)
+        else:
+            snapshot = market_data_agent.fetch(scan_symbols, held_symbols=pos, session=session, feed=feed)
+        if not snapshot.bars and session.name != 'overnight':
+            feed = DataFeed.SIP
+            snapshot = market_data_agent.fetch(scan_symbols, held_symbols=pos, session=session, feed=feed)
+        if session.name == 'overnight' and not snapshot.bars:
+            # Read-only indicative price research; never feed these quotes to execution.
+            indicative = LevelOneQuoteAgent(data, feed=DataFeed.OVERNIGHT, fallback_feed=None)
+            observed = indicative.fetch(RESEARCH_CORE)
+            print(f'[OVERNIGHT RESEARCH] indicative_quotes={sum(q.available for q in observed.values())}/{len(observed)}; verified BOATS bars unavailable; orders paused')
+    eligible_symbols = liquid_watchlist(snapshot.bars, SYMBOLS, maximum=40)
+    print(f'[UNIVERSE] scanned={len(set(SYMBOLS))} liquid_candidates={len(eligible_symbols)}')
     bars_by_symbol = snapshot.bars
     advanced_regime = advanced_regime_classifier.classify(
         bars_by_symbol, MARKET_BENCHMARKS
     )
+    if session is not None:
+        advanced_regime = replace(advanced_regime, name=session.prefix + advanced_regime.name)
     if ADVANCED_SYSTEM_ENABLED:
         current_prices = {
             symbol: float(bars["close"].iloc[-1])
@@ -406,7 +512,7 @@ def run_cycle():
             if symbol in current_prices and isinstance(bars.index, pd.DatetimeIndex)
             and bars.index.tz is not None
         }
-        resolved_updates = advanced_store.update_counterfactuals(current_prices, price_times=price_times)
+        resolved_updates = advanced_store.update_counterfactuals(current_prices, price_times=price_times, session=session, regular_only=session is None)
         print(
             f"[ADVANCED REGIME] {advanced_regime.name} trend={advanced_regime.trend} "
             f"vol={advanced_regime.volatility} breadth={advanced_regime.breadth:.2f} "
@@ -415,17 +521,27 @@ def run_cycle():
     if snapshot.transport_ok:
         guardian.record_success('market_data')
     else:
-        guardian.record_failure('market_data')
+        # Unentitled extended data is not a regular-session infrastructure outage.
+        if session is None:
+            guardian.record_failure('market_data')
+        else:
+            print('[EXTENDED DATA] transport unavailable; no entries authorized')
     print(f'[DATA AGENT] ready={len(snapshot.bars)} rejected={len(snapshot.rejected)} '
           f'requests={snapshot.request_count} elapsed={snapshot.elapsed_seconds:.3f}s')
     for symbol, reason in snapshot.rejected.items():
-        print(f'[DATA QUALITY] {symbol}: {reason}')
+        if symbol in pos or symbol in MARKET_BENCHMARKS:
+            print(f'[DATA QUALITY] {symbol}: {reason}')
+    if session is not None and snapshot.rejected:
+        print(f'[EXTENDED DATA] rejected={len(snapshot.rejected)} of {len(set(scan_symbols))}; no stale data used')
     # Daily limits and entry failures must never bypass position protection.
-    exits_healthy = manage_positions(pos, bars_by_symbol, orders)
+    exits_healthy = manage_positions(pos, bars_by_symbol, orders, **({"session": session} if session else {}))
     if _clock_degraded or not guardian.entry_allowed() or not exits_healthy:
         print('[GUARDIAN] entries paused; exit management remains active')
         return True
     pnl = account_daily_pnl()
+    if session is not None and (not ADVANCED_SYSTEM_ENABLED or not snapshot.transport_ok or not all(s in bars_by_symbol for s in MARKET_BENCHMARKS)):
+        print("[EXTENDED GUARD] advanced evidence and fresh complete benchmark data required")
+        return True
     if not reconciled or execution.pending():
         print('[ENTRY GUARD] unresolved orders; entries paused')
         return True
@@ -435,6 +551,14 @@ def run_cycle():
     if not math.isfinite(pnl):
         print('[ENTRY GUARD] invalid daily P/L')
         return True
+    if EXTENDED_HOURS_ENABLED:
+        cycle_start = day_start(datetime.now(timezone.utc)).isoformat()
+        realized_today = journal.connection.execute(
+            "SELECT COALESCE(SUM(realized_pnl),0) FROM paper_trades WHERE status='CLOSED' AND fill_verified=1 AND closed_at>=?",
+            (cycle_start,)).fetchone()[0]
+        if not math.isfinite(float(realized_today)) or realized_today <= -DAILY_LOSS_LIMIT or realized_today >= DAILY_PROFIT_TARGET:
+            print('[ENTRY GUARD] combined extended/regular realized daily limit; exits remain active')
+            return True
     # Re-read after exits; include all broker pending orders in exposure gating.
     pos, orders = positions(), open_orders()
     if orders:
@@ -448,7 +572,7 @@ def run_cycle():
     catalyst_map = {}
     if ADVANCED_SYSTEM_ENABLED and RESEARCH_GATE_ENABLED:
         try:
-            catalyst_map = research_gate.scan_watchlist(SYMBOLS)
+            catalyst_map = research_gate.scan_watchlist(eligible_symbols)
             active_catalysts = sum(1 for value in catalyst_map.values() if value.get("count", 0))
             risky_catalysts = sum(1 for value in catalyst_map.values() if value.get("risky_count", 0))
             print(
@@ -459,7 +583,7 @@ def run_cycle():
             print(f"[CATALYST SCANNER] unavailable {type(exc).__name__}; price strategies continue")
             catalyst_map = {}
 
-    ranked = scout.rank({s: b for s, b in bars_by_symbol.items() if s in SYMBOLS and s not in pos})
+    ranked = scout.rank({s: b for s, b in bars_by_symbol.items() if s in eligible_symbols and s not in pos})
     plan_cache = {}
     def technical_plan(item):
         if item.symbol not in plan_cache:
@@ -546,12 +670,18 @@ def run_cycle():
         ))
     quote_map = {}
     if LEVEL1_QUOTES_ENABLED and candidates:
-        quote_map = quote_agent.fetch([item.symbol for item in candidates])
+        quote_map = (extended_quote_agent(session) if session else quote_agent).fetch([item.symbol for item in candidates])
         ready_quotes = sum(1 for quote in quote_map.values() if quote.available)
         print(f"[LEVEL1 QUOTES] ready={ready_quotes}/{len(candidates)}")
     # Execute in rank order, rather than watchlist order.
     for item in candidates:
         quote = quote_map.get(item.symbol)
+        if session is not None and (not LEVEL1_QUOTES_ENABLED or not extended_quote_valid(quote, session)):
+            print(f'[EXTENDED QUOTE] {item.symbol} BLOCK: requires fresh current-session executable quote, tight spread, and time to fill')
+            continue
+        if session is not None and not extended_asset_ok(item.symbol, session):
+            print(f'[EXTENDED ASSET] {item.symbol} BLOCK: broker eligibility not confirmed')
+            continue
         if LEVEL1_QUOTES_ENABLED:
             if quote is None or not quote.available:
                 reason = quote.reason if quote is not None else "quote missing"
@@ -638,7 +768,7 @@ def run_cycle():
             continue
         intraday = None
         if INTRADAY_CONTEXT_ENABLED:
-            intraday = intraday_context.fetch(item.symbol)
+            intraday = intraday_context.fetch(item.symbol, **({"session": session, "feed": feed} if session else {}))
             rvol_text = f"{intraday.relative_volume:.2f}x" if intraday.relative_volume is not None else "n/a"
             vwap_text = f"{intraday.vwap:.2f}" if intraday.vwap is not None else "n/a"
             print(f"[INTRADAY CONTEXT] {item.symbol} {'PASS' if intraday.allowed else 'BLOCK'} "
@@ -736,6 +866,13 @@ def run_cycle():
                 features=features,
                 reason=meta.reason,
             )
+            # Separate extended-hours calibration must prove positive net returns before any new exposure.
+            if session is not None and meta.allowed:
+                recent = advanced_store.calibration(meta.strategy, meta.regime, minimum=50,
+                    since=(datetime.now(timezone.utc)-timedelta(days=14)).isoformat(), verified_only=True)
+                if recent['probability'] is None or recent['probability'] < ADVANCED_MIN_PROBABILITY or recent['expectancy_pct'] is None or recent['expectancy_pct'] <= max(0.10, float(quote.spread_bps)/100):
+                    print(f'[EXTENDED EVIDENCE] {item.symbol} BLOCK verified={recent["sample"]}/50; positive net evidence required')
+                    continue
             if not meta.allowed:
                 journal.record_cycle(
                     symbol=item.symbol,
@@ -754,7 +891,7 @@ def run_cycle():
         # ambiguous submission cannot permit a second recovery attempt that day.
         entry_cap = min(MAX_DAILY_ENTRIES, 1) if recovery_probe else MAX_DAILY_ENTRIES
         block = execution.entry_block(item.symbol, cooldown_minutes=ENTRY_COOLDOWN_MINUTES,
-                                      daily_entries=entry_cap)
+                                      daily_entries=entry_cap, **({"trade_day_start": day_start(datetime.now(timezone.utc))} if EXTENDED_HOURS_ENABLED else {}))
         if recovery_probe and pos:
             block = "paper recovery requires a flat portfolio"
         if recovery_probe and block:
@@ -785,7 +922,7 @@ def run_cycle():
             rationale_parts.append("trusted_research=passed")
         if quote is not None and quote.available:
             rationale_parts.append(f"spread_bps={quote.spread_bps:.2f}")
-        notional = min(risk.notional, 5.0) if recovery_probe else risk.notional
+        notional = min(risk.notional, 5.0) if recovery_probe or session is not None else risk.notional
         if recovery_probe:
             rationale_parts.append("paper_recovery_probe=true")
             print(f"[PAPER RECOVERY] {item.symbol} approved bounded probe notional=${notional:.2f}")
@@ -793,6 +930,7 @@ def run_cycle():
             item.symbol, item.price, notional, item.signal.score,
             rationale="; ".join(rationale_parts),
             reference_price=quote.ask if quote is not None and quote.available else item.price,
+            **({"session": session, "quote": quote} if session else {}),
         )
         journal.record_cycle(symbol=item.symbol, current_price=item.price,
                              market_data=bar_data(bars_by_symbol[item.symbol]), signal=item.signal,
@@ -808,6 +946,7 @@ def run():
     except OSError:
         print('[DASHBOARD] feed unavailable; trading loop continues')
     print(f'Paper agent started. Symbols: {SYMBOLS}')
+    print(f'[EXTENDED CONFIG] enabled={EXTENDED_HOURS_ENABLED}; US equities 24/5 where calendar and fresh data authorize; paper-only limits; weekends research only; universe={len(set(SYMBOLS))}')
     broker_equity = account_equity()
     print(f'Broker paper equity: ${broker_equity:,.2f} (not used as strategy bankroll)')
     print(f'Virtual strategy bankroll: ${PAPER_BANKROLL:,.2f}')
@@ -873,4 +1012,5 @@ def run():
 
 if __name__ == '__main__':
     run()
+
 

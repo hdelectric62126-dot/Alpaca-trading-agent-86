@@ -221,3 +221,26 @@ but excluded from production calibration. The nightly shadow lab uses verified
 full-gate observations and thins repeated symbol/strategy/regime samples.
 The stricter recovery evidence requirement can delay paper orders; no actual
 order is forced and the paper-only lock and risk limits remain in place.
+
+
+## Expanded market coverage and extended-hours paper trading
+
+The default universe contains 144 diversified exchange-listed stocks and ETFs;
+each scan requests bounded batches and dynamically ranks candidates by observed
+traded dollar volume. Only the 40 liquid candidates enter the existing scoring
+pipeline; portfolio sizing, correlation, daily loss/entry limits and verified fill
+accounting remain in force. Historical advisory research rotates through 20 names per closed-day run to limit request overhead.
+
+`EXTENDED_HOURS_ENABLED=true` (default) evaluates premarket, after-hours and
+eligible overnight sessions using Alpaca's calendar and New York trading dates.
+All extended-session orders use explicit fractional quantities, DAY limits,
+`extended_hours=true`, broker asset eligibility and fresh current-session quotes.
+Entry spread and price gates apply, stale limit orders are canceled and reconciled,
+and overnight orders require current BOATS data and verified asset tradability;
+indicative/delayed overnight data remains research-only. No new subscription is
+purchased. Weekends, holidays, unknown calendar states and special early-close
+postmarket windows do not authorize orders. Stock execution is not 24/7.
+Extended entries are capped at $5 and require 50 independent, timestamp-verified
+same-session samples with positive expected return after costs, in addition to
+all ordinary entry and portfolio checks. Session-specific calibration never
+mixes regular and extended hours. No position or historical loss is reset.

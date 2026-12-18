@@ -4,7 +4,7 @@ import math
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from alpaca.trading.requests import MarketOrderRequest
+from alpaca.trading.requests import MarketOrderRequest, LimitOrderRequest
 from alpaca.trading.enums import OrderSide, TimeInForce
 from alpaca.common.exceptions import APIError
 
@@ -33,6 +33,8 @@ class PaperExecution:
             'reference_price': 'REAL',
             'rationale': 'TEXT',
             'slippage_bps': 'REAL',
+            'extended_hours': 'INTEGER NOT NULL DEFAULT 0',
+            'limit_price': 'REAL',
         }
         for name, definition in migrations.items():
             if name not in columns:
@@ -43,7 +45,7 @@ class PaperExecution:
         return self.db.execute("SELECT * FROM order_intents WHERE status = 'pending'").fetchall()
 
     def submit(self, symbol, side, *, score=0, notional=None, quantity=None,
-               entry_price=None, reference_price=None, rationale=None):
+               entry_price=None, reference_price=None, rationale=None, extended_hours=False, limit_price=None):
         if not isinstance(symbol, str) or not symbol.strip():
             raise ValueError('Symbol is required')
         symbol = symbol.strip().upper()
@@ -63,18 +65,26 @@ class PaperExecution:
             raise RuntimeError(f"Unresolved order for {symbol}; refusing duplicate")
         client_id = 'agent86-' + uuid.uuid4().hex
         # Local model validation must finish before the durable intent exists.
-        request = MarketOrderRequest(symbol=symbol, side=OrderSide(side),
-                                     time_in_force=TimeInForce.DAY,
-                                     notional=notional, qty=quantity, client_order_id=client_id)
+        if extended_hours:
+            if quantity is None or notional is not None or limit_price is None or not math.isfinite(float(limit_price)) or limit_price <= 0:
+                raise ValueError('extended-hours orders require a positive limit and explicit quantity')
+            request = LimitOrderRequest(symbol=symbol, side=OrderSide(side), time_in_force=TimeInForce.DAY,
+                                        qty=quantity, limit_price=limit_price, extended_hours=True, client_order_id=client_id)
+        else:
+            if limit_price is not None:
+                raise ValueError('limit price requires explicit extended-hours execution')
+            request = MarketOrderRequest(symbol=symbol, side=OrderSide(side),
+                                         time_in_force=TimeInForce.DAY,
+                                         notional=notional, qty=quantity, client_order_id=client_id)
         # Commit before sending: an ambiguous timeout must never trigger another order.
         with self.db:
             self.db.execute('''INSERT INTO order_intents
                 (client_id, symbol, side, score, entry_price, notional, quantity,
-                 reference_price, rationale, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                 reference_price, rationale, created_at, extended_hours, limit_price)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
                 (client_id, symbol, side, score, entry_price, notional, quantity,
                  reference_price, str(rationale) if rationale is not None else None,
-                 datetime.now(timezone.utc).isoformat()))
+                 datetime.now(timezone.utc).isoformat(), int(extended_hours), limit_price))
         try:
             order = self.trading.submit_order(order_data=request)
         except APIError as exc:
@@ -99,6 +109,10 @@ class PaperExecution:
             try:
                 order = (self.trading.get_order_by_id(row['order_id']) if row['order_id']
                          else self.trading.get_order_by_client_id(row['client_id']))
+                self._validate_identity(row, order)
+                if not row['order_id']:
+                    with self.db:
+                        self.db.execute("UPDATE order_intents SET order_id=? WHERE client_id=?", (str(order.id), row['client_id']))
                 self.reconcile_one(row['client_id'], order)
             except Exception as exc:
                 healthy = False
@@ -133,6 +147,10 @@ class PaperExecution:
             raise ValueError('Filled order has no filled quantity')
         if row['quantity'] is not None and qty > float(row['quantity']) + 1e-8:
             raise ValueError('Broker filled quantity exceeds request')
+        if qty > 0 and row['extended_hours']:
+            limit = float(row['limit_price'])
+            if (row['side'] == 'buy' and price > limit + 1e-8) or (row['side'] == 'sell' and price < limit - 1e-8):
+                raise ValueError('Broker fill violates extended-hours limit')
         now = datetime.now(timezone.utc)
         completed = value(order, 'filled_at') or value(order, 'updated_at')
         if completed is None:
@@ -205,11 +223,13 @@ class PaperExecution:
             else:
                 print(f"[FILL VERIFIED] SELL {row['symbol']} qty={qty:.9f} price={price:.4f}{slip} realized_pnl=${realized_pnl:.4f} broker_status={status}")
 
-    def entry_block(self, symbol, now=None, cooldown_minutes=30, daily_entries=6):
+    def entry_block(self, symbol, now=None, cooldown_minutes=30, daily_entries=6, trade_day_start=None):
         now = now or datetime.now(timezone.utc)
         from zoneinfo import ZoneInfo
         local = now.astimezone(ZoneInfo('America/New_York'))
         start = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
+        if trade_day_start is not None:
+            start = trade_day_start.astimezone(timezone.utc).isoformat()
         count = self.db.execute("SELECT COUNT(*) FROM order_intents WHERE side='buy' AND created_at>=?", (start,)).fetchone()[0]
         if count >= daily_entries:
             return 'daily entry attempt cap reached'
@@ -223,3 +243,18 @@ class PaperExecution:
                            (symbol, cutoff, cutoff)).fetchone():
             return 'symbol cooldown or unresolved order'
         return None
+
+
+    def cancel_stale_extended(self, now=None, max_age_seconds=120):
+        """Cancel only our aged extended limit intents; never assume cancellation/fill."""
+        now = now or datetime.now(timezone.utc)
+        for row in self.pending():
+            if not row['extended_hours'] or not row['order_id']:
+                continue
+            if (now - datetime.fromisoformat(row['created_at'])).total_seconds() < max_age_seconds:
+                continue
+            try:
+                self.trading.cancel_order_by_id(row['order_id'])
+                print(f"[EXTENDED CANCEL REQUEST] {row['symbol']} expired quote/intent; awaiting broker reconciliation")
+            except Exception as exc:
+                print(f"[EXTENDED CANCEL] {row['symbol']} unresolved: {type(exc).__name__}")
