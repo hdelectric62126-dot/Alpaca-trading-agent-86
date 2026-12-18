@@ -26,7 +26,7 @@ class MarketDataAgent:
         self.lookback = lookback
         self.max_age_seconds = max_age_seconds
 
-    def clean(self, bars, symbol, now, *, minimum_bars):
+    def clean(self, bars, symbol, now, *, minimum_bars, session=None):
         if bars is None or bars.empty:
             raise ValueError('no bars returned')
         if isinstance(bars.index, pd.MultiIndex):
@@ -46,6 +46,9 @@ class MarketDataAgent:
         mask = ((eastern.date == current.tz_convert('America/New_York').date())
                 & (minute >= 570) & (minute < 960)
                 & (bars.index < current.floor('min')))
+        if session is not None:
+            mask = ((bars.index >= pd.Timestamp(session.start)) & (bars.index < pd.Timestamp(session.end))
+                    & (bars.index < current.floor('min')))
         bars = bars.loc[mask].tail(self.lookback)
         if len(bars) < minimum_bars:
             raise ValueError('insufficient completed session bars')
@@ -66,16 +69,28 @@ class MarketDataAgent:
             raise ValueError('inconsistent high/low prices')
         return bars
 
-    def fetch(self, symbols, *, held_symbols=(), now=None):
+    def fetch(self, symbols, *, held_symbols=(), now=None, session=None, feed=DataFeed.IEX):
         now = now or datetime.now(timezone.utc)
         symbols = list(dict.fromkeys(symbols))
         snapshot = MarketSnapshot()
         if not symbols:
             return snapshot
+        # Bound the 10,000-bar API page so large universes do not starve later symbols.
+        chunk_size = max(1, min(35, 9000 // max(self.lookback * 3, 90)))
+        if len(symbols) > chunk_size:
+            for i in range(0, len(symbols), chunk_size):
+                part = self.fetch(symbols[i:i+chunk_size], held_symbols=held_symbols, now=now,
+                                  session=session, feed=feed)
+                snapshot.bars.update(part.bars)
+                snapshot.rejected.update(part.rejected)
+                snapshot.request_count += part.request_count
+                snapshot.elapsed_seconds += part.elapsed_seconds
+                snapshot.transport_ok = snapshot.transport_ok and part.transport_ok
+            return snapshot
         started = time.monotonic()
         request = StockBarsRequest(symbol_or_symbols=symbols, timeframe=TimeFrame.Minute,
                                    start=now-timedelta(minutes=max(self.lookback*3, 90)),
-                                   end=now, feed=DataFeed.IEX, limit=10000)
+                                   end=now, feed=feed, limit=10000)
         snapshot.request_count = 1
         try:
             all_bars = self.client.get_stock_bars(request).df
@@ -92,8 +107,9 @@ class MarketDataAgent:
                     try:
                         snapshot.bars[symbol] = self.clean(
                             all_bars, symbol, now,
-                            minimum_bars=2 if symbol in held_symbols else max(10, self.lookback//2))
+                            minimum_bars=2 if symbol in held_symbols else max(10, self.lookback//2), session=session)
                     except (ValueError, KeyError, TypeError) as exc:
                         snapshot.rejected[symbol] = str(exc)
         snapshot.elapsed_seconds = round(time.monotonic()-started, 4)
         return snapshot
+

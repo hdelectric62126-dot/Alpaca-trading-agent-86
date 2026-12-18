@@ -209,12 +209,13 @@ class IntradayContextAgent:
         self.timeout_days = int(timeout_days)
         self._cache = {}
 
-    def fetch(self, symbol: str, *, now=None) -> IntradayReport:
+    def fetch(self, symbol: str, *, now=None, session=None, feed=None) -> IntradayReport:
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None:
             raise ValueError("now must be timezone-aware")
         symbol = symbol.strip().upper()
-        cached = self._cache.get(symbol)
+        cache_key = (symbol, session.start if session is not None else "regular", feed)
+        cached = self._cache.get(cache_key)
         mono = time.monotonic()
         if cached and mono - cached[0] < self.cache_seconds:
             return cached[1]
@@ -224,12 +225,28 @@ class IntradayContextAgent:
             timeframe=TimeFrame.Minute,
             start=now - timedelta(days=self.timeout_days),
             end=now,
-            feed=DataFeed.IEX,
+            feed=feed or (DataFeed.BOATS if session is not None and session.name == "overnight" else DataFeed.IEX),
             limit=5000,
         )
         try:
             raw = self.client.get_stock_bars(request).df
-            bars = _regular_session(_normalize(raw, symbol), now)
+            bars = _normalize(raw, symbol)
+            if session is None:
+                bars = _regular_session(bars, now)
+            else:
+                # Use past same-type windows for higher-timeframe context, with fresh
+                # current-session bars independently required by the execution gate.
+                et = bars.index.tz_convert('America/New_York')
+                minute = et.hour * 60 + et.minute
+                if session.name == 'overnight':
+                    mask = (minute >= 1200) | (minute < 240)
+                elif session.name == 'premarket':
+                    mask = (minute >= 240) & (minute < 570)
+                else:
+                    mask = (minute >= 960) & (minute < 1200)
+                bars = bars.loc[mask & (bars.index < pd.Timestamp(now).floor('min'))]
+                if bars.empty or not session.contains(bars.index[-1].to_pydatetime()):
+                    raise ValueError('no current extended session context')
             report = build_intraday_report(bars)
         except Exception as exc:
             report = IntradayReport(
@@ -237,5 +254,6 @@ class IntradayContextAgent:
                 "insufficient live data available: intraday market data " + type(exc).__name__,
                 None, None, None, None, None, "unknown",
             )
-        self._cache[symbol] = (mono, report)
+        self._cache[cache_key] = (mono, report)
         return report
+

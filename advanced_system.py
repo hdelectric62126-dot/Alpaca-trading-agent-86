@@ -17,6 +17,7 @@ import statistics
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from universe import SECTOR_LOOKUP
 
 
 SECTOR_MAP = {
@@ -43,6 +44,7 @@ SECTOR_MAP = {
     "SPY": "benchmark",
     "QQQ": "benchmark",
 }
+SECTOR_MAP.update(SECTOR_LOOKUP)
 
 
 def _finite(value) -> bool:
@@ -181,9 +183,9 @@ class AdvancedFeatureStore:
         cutoff = (now - timedelta(seconds=int(dedupe_seconds))).isoformat()
         existing = self.db.execute(
             """SELECT id FROM advanced_opportunities
-               WHERE symbol=? AND decision=? AND strategy=? AND observed_at>=?
+               WHERE symbol=? AND decision=? AND strategy=? AND regime=? AND observed_at>=?
                ORDER BY id DESC LIMIT 1""",
-            (symbol, str(decision), str(strategy), cutoff),
+            (symbol, str(decision), str(strategy), str(regime), cutoff),
         ).fetchone()
         if existing:
             return int(existing["id"])
@@ -205,7 +207,7 @@ class AdvancedFeatureStore:
         return int(cur.lastrowid)
 
     def update_counterfactuals(self, current_prices: dict[str, float], *, now=None,
-                               price_times=None):
+                               price_times=None, session=None, regular_only=False):
         """Observe only completed same-session prices within a three-minute horizon tolerance.
 
         No missing horizon is filled from a later scan. Existing unverified
@@ -227,6 +229,10 @@ class AdvancedFeatureStore:
                 if elapsed < 0:
                     continue
                 same_session = now.astimezone(eastern).date() == observed.astimezone(eastern).date()
+                if session is not None:
+                    same_session = session.contains(now) and session.contains(observed) and row['regime'].startswith(session.prefix)
+                elif regular_only:
+                    same_session = same_session and not row['regime'].startswith('extended:')
                 updates = {}
                 if not same_session or elapsed > 63:
                     # Stale/missing symbols and overnight rows must not
@@ -239,7 +245,7 @@ class AdvancedFeatureStore:
                         price_at = _utc_now(price_at)
                         age = (now - price_at).total_seconds()
                         offset = (price_at - observed).total_seconds() / 60.0
-                        if 0 <= age <= 180 and 0 <= offset <= 63 and price_at.astimezone(eastern).date() == observed.astimezone(eastern).date():
+                        if 0 <= age <= 180 and 0 <= offset <= 63 and (session.contains(price_at) if session is not None else price_at.astimezone(eastern).date() == observed.astimezone(eastern).date()):
                             move_pct = (float(value) / float(row["price"]) - 1.0) * 100.0
                             if offset <= 60:
                                 updates["max_favorable_60m_pct"] = max(float(row["max_favorable_60m_pct"] or 0.0), move_pct)
@@ -1055,4 +1061,5 @@ def build_feature_vector(
         if isinstance(value, float) and not math.isfinite(value):
             features[key] = None
     return features
+
 
