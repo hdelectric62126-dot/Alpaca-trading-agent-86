@@ -821,27 +821,47 @@ class AdvancedDecisionEngine:
         health = self.store.rolling_trade_health()
         recovery_probe = False
         if health["negative"]:
-            # Historical losses continue to prohibit normal entries. In the
-            # paper-only runtime a bounded recovery probe may collect new verified
-            # evidence, but only after all ordinary gates and fresh calibration pass.
-            if allow_paper_recovery and not failures:
-                cutoff = (_utc_now(now) - timedelta(days=14)).isoformat()
-                recent = self.store.calibration(winner.name, regime.name, minimum=50,
-                                                since=cutoff, verified_only=self.verified_calibration)
-                recovery_probe = (
-                    recent["sample"] >= 50
-                    and recent["probability"] is not None
-                    and recent["probability"] >= self.minimum_probability
-                    and recent["expectancy_pct"] is not None
-                    and recent["expectancy_pct"] > cost_pct
-                    and (recent["probability"] * self.take_profit_pct * 100.0
-                         - (1.0 - recent["probability"]) * self.stop_loss_pct * 100.0
-                         - cost_pct) > self.minimum_expected_value_pct
-                )
-            if not recovery_probe:
+            # A losing historical regime cannot authorize ordinary entries. For
+            # a paper-only recovery probe, evaluate the fresh verified cohort on
+            # its own merits rather than additionally requiring the older
+            # aggregate to be positive. Retain all score, portfolio, costs and
+            # positive-expectancy gates, and the 50-sample requirement.
+            cutoff = (_utc_now(now) - timedelta(days=14)).isoformat()
+            recent = self.store.calibration(winner.name, regime.name, minimum=50,
+                                            since=cutoff, verified_only=True)
+            recent_probability = recent["probability"]
+            recent_expectancy = recent["expectancy_pct"]
+            recent_ev = (
+                float(recent_probability) * self.take_profit_pct * 100.0
+                - (1.0 - float(recent_probability)) * self.stop_loss_pct * 100.0
+                - cost_pct if _finite(recent_probability) else None
+            )
+            recovery_probe = (
+                allow_paper_recovery
+                and winner.score >= self.minimum_strategy_score
+                and portfolio_ok
+                and recent["sample"] >= 50
+                and _finite(recent_probability)
+                and recent_probability >= self.minimum_probability
+                and _finite(recent_expectancy)
+                and recent_expectancy > cost_pct
+                and _finite(recent_ev)
+                and recent_ev > self.minimum_expected_value_pct
+            )
+            if recovery_probe:
+                failures = []
+                probability = float(recent_probability)
+                expected_value_pct = float(recent_ev)
+                calibration = recent
+            else:
+                evidence = f"fresh verified={recent['sample']}/50"
+                if _finite(recent_expectancy):
+                    evidence += f" net_observed={recent_expectancy-cost_pct:.3f}%"
+                if _finite(recent_ev):
+                    evidence += f" modeled_ev={recent_ev:.3f}%"
                 failures.append(
                     f"rolling live-paper expectancy is non-positive across {health['sample']} closed trades; "
-                    "recovery requires fresh positive calibration and all ordinary entry gates"
+                    f"recovery requires fresh positive calibration and all ordinary entry gates ({evidence})"
                 )
 
         return MetaDecision(

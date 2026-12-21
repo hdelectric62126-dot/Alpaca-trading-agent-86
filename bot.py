@@ -16,7 +16,7 @@ from alpaca.data.timeframe import TimeFrame
 from alpaca.data.enums import DataFeed
 
 from strategy import score_signal
-from execution import PaperExecution
+from execution import PaperExecution, terminal_without_fill
 from guardian_agent import GuardianAgent
 from market_data_agent import MarketDataAgent
 from dashboard_feed import start_dashboard_feed
@@ -32,7 +32,7 @@ from trade_gate import assess_market_regime, build_technical_plan
 from research_gate import ResearchGate
 from decision_intelligence import DecisionIntelligenceAgent
 from intraday_intelligence import IntradayContextAgent
-from quote_intelligence import LevelOneQuoteAgent
+from quote_intelligence import LevelOneQuoteAgent, entry_quote_rejection
 from market_sessions import ExtendedSessionCalendar, asset_eligible, day_start
 from universe import DEFAULT_UNIVERSE, liquid_watchlist
 from advanced_system import (
@@ -362,7 +362,8 @@ def submit_buy(symbol, price, notional, score=0, rationale=None, reference_price
     else:
         order = execution.submit(symbol, 'buy', score=score, notional=round(notional, 2),
                                  reference_price=reference_price or price, rationale=rationale)
-    print(f"[PAPER BUY SUBMITTED] {symbol} ${notional:.2f} order={order.id}")
+    label = "PAPER BUY REJECTED" if terminal_without_fill(order) else "PAPER BUY SUBMITTED"
+    print(f"[{label}] {symbol} ${notional:.2f} order={order.id}")
     return order, notional
 
 
@@ -379,7 +380,8 @@ def submit_sell(symbol, qty, reason, entry_price, reference_price=None, *, sessi
     else:
         order = execution.submit(symbol, 'sell', quantity=qty, entry_price=entry_price,
                                  reference_price=reference_price, rationale=reason)
-    print(f"[PAPER SELL SUBMITTED] {symbol} qty={qty} reason={reason} order={order.id}")
+    label = "PAPER SELL REJECTED" if terminal_without_fill(order) else "PAPER SELL SUBMITTED"
+    print(f"[{label}] {symbol} qty={qty} reason={reason} order={order.id}")
     return order
 
 
@@ -428,8 +430,12 @@ def manage_positions(pos, bars_by_symbol, orders, *, session=None):
                 order = submit_sell(symbol, qty, decision.reason, entry,
                                     reference_price=float(bars['close'].iloc[-1]),
                                     **({"session": session, "quote": exit_quotes.get(symbol)} if session else {}))
+                rejected = terminal_without_fill(order)
+                if rejected:
+                    healthy = False
                 journal.record_cycle(symbol=symbol, current_price=float(bars['close'].iloc[-1]),
-                                     market_data=bar_data(bars), decision='SELL', order=order)
+                                     market_data=bar_data(bars), decision='REJECT' if rejected else 'SELL', order=order,
+                                     rejection_reason='broker terminal exit without fill' if rejected else None)
             else:
                 price = float(bars['close'].iloc[-1])
                 journal.record_cycle(symbol=symbol, current_price=price, market_data=bar_data(bars),
@@ -683,57 +689,17 @@ def run_cycle():
             print(f'[EXTENDED ASSET] {item.symbol} BLOCK: broker eligibility not confirmed')
             continue
         if LEVEL1_QUOTES_ENABLED:
-            if quote is None or not quote.available:
-                reason = quote.reason if quote is not None else "quote missing"
-                journal.record_cycle(
-                    symbol=item.symbol, current_price=item.price,
+            reason = entry_quote_rejection(quote, item.price, now=datetime.now(timezone.utc),
+                max_age_seconds=MAX_QUOTE_AGE_SECONDS, max_spread_bps=MAX_SPREAD_BPS,
+                max_dislocation_pct=MAX_QUOTE_DISLOCATION_PCT, extended=session is not None)
+            if reason:
+                journal.record_cycle(symbol=item.symbol, current_price=item.price,
                     market_data=bar_data(bars_by_symbol[item.symbol]), signal=item.signal,
-                    decision='REJECT', rejection_reason='level-1 quote: ' + reason,
-                )
+                    decision='REJECT', rejection_reason='level-1 quote: ' + reason)
                 print(f"[LEVEL1 GATE] {item.symbol} BLOCK: {reason}")
                 continue
-            quote_feed = (quote.feed or "unknown").lower()
-            if quote.spread_bps is None:
-                reason = "spread unavailable"
-                journal.record_cycle(
-                    symbol=item.symbol, current_price=item.price,
-                    market_data=bar_data(bars_by_symbol[item.symbol]), signal=item.signal,
-                    decision='REJECT', rejection_reason='level-1 quote: ' + reason,
-                )
-                print(f"[LEVEL1 GATE] {item.symbol} BLOCK: {reason}")
-                continue
-            # SIP is consolidated and safe for a hard spread gate. IEX is only one
-            # exchange, so a wide IEX spread can be a false liquidity signal.
-            # On IEX fallback, gate the buy-side ask against the completed-bar
-            # reference instead of rejecting solely because the IEX bid is sparse.
-            if quote.spread_bps > MAX_SPREAD_BPS and quote_feed == "sip":
-                reason = f"SIP spread {quote.spread_bps:.2f}bps exceeds {MAX_SPREAD_BPS:.1f}bps"
-                journal.record_cycle(
-                    symbol=item.symbol, current_price=item.price,
-                    market_data=bar_data(bars_by_symbol[item.symbol]), signal=item.signal,
-                    decision='REJECT', rejection_reason='level-1 quote: ' + reason,
-                )
-                print(f"[LEVEL1 GATE] {item.symbol} BLOCK: {reason}")
-                continue
-
-            live_reference = float(quote.mid) if quote_feed == "sip" else float(quote.ask)
-            dislocation = abs(live_reference / float(item.price) - 1.0)
-            if dislocation > MAX_QUOTE_DISLOCATION_PCT:
-                reason = (
-                    f"{quote_feed} quote reference differs {dislocation*100:.2f}% "
-                    "from last completed bar"
-                )
-                journal.record_cycle(
-                    symbol=item.symbol, current_price=item.price,
-                    market_data=bar_data(bars_by_symbol[item.symbol]), signal=item.signal,
-                    decision='REJECT', rejection_reason='level-1 quote: ' + reason,
-                )
-                print(f"[LEVEL1 GATE] {item.symbol} BLOCK: {reason}")
-                continue
-            print(
-                f"[LEVEL1 GATE] {item.symbol} PASS feed={quote_feed} "
-                f"bid={quote.bid:.4f} ask={quote.ask:.4f} spread={quote.spread_bps:.2f}bps"
-            )
+            print(f"[LEVEL1 GATE] {item.symbol} PASS feed={quote.feed} "
+                  f"bid={quote.bid:.4f} ask={quote.ask:.4f} spread={quote.spread_bps:.2f}bps")
         if not regime.allowed:
             journal.record_cycle(symbol=item.symbol, current_price=item.price,
                                  market_data=bar_data(bars_by_symbol[item.symbol]), signal=item.signal,
@@ -826,6 +792,25 @@ def run_cycle():
                                      market_data=bar_data(bars_by_symbol[item.symbol]), signal=item.signal,
                                      decision='REJECT', rejection_reason='research gate: ' + research.reason)
                 continue
+        # Research/technical checks may take seconds or longer. Refresh the executable
+        # quote before computing costs and qualification; never use a stale first quote.
+        if LEVEL1_QUOTES_ENABLED:
+            quote = (extended_quote_agent(session) if session else quote_agent).fetch([item.symbol]).get(item.symbol)
+            now = datetime.now(timezone.utc)
+            reason = entry_quote_rejection(quote, item.price, now=now,
+                max_age_seconds=MAX_QUOTE_AGE_SECONDS, max_spread_bps=MAX_SPREAD_BPS,
+                max_dislocation_pct=MAX_QUOTE_DISLOCATION_PCT, extended=session is not None)
+            if not reason and session is not None and not extended_quote_valid(quote, session):
+                reason = "extended session quote no longer eligible"
+            if not reason and (now - bars_by_symbol[item.symbol].index[-1].to_pydatetime()).total_seconds() > MAX_BAR_AGE_SECONDS:
+                reason = "completed bar expired during qualification"
+            if reason:
+                print(f"[EXECUTION QUOTE] {item.symbol} BLOCK: {reason}")
+                journal.record_cycle(symbol=item.symbol, current_price=item.price,
+                    market_data=bar_data(bars_by_symbol[item.symbol]), signal=item.signal,
+                    decision='REJECT', rejection_reason='execution quote: ' + reason)
+                continue
+            print(f"[EXECUTION QUOTE] {item.symbol} PASS feed={quote.feed} spread={quote.spread_bps:.2f}bps")
         if ADVANCED_SYSTEM_ENABLED:
             features = build_feature_vector(
                 item,
@@ -934,7 +919,8 @@ def run_cycle():
         )
         journal.record_cycle(symbol=item.symbol, current_price=item.price,
                              market_data=bar_data(bars_by_symbol[item.symbol]), signal=item.signal,
-                             decision='BUY', order=order)
+                             decision='REJECT' if terminal_without_fill(order) else 'BUY', order=order,
+                              rejection_reason='broker terminal without fill' if terminal_without_fill(order) else None)
         # Refresh on next scan rather than assuming a submitted order has filled.
         break
     return True
