@@ -17,6 +17,11 @@ def value(obj, name, default=None):
     return getattr(result, "value", result)
 
 
+def terminal_without_fill(order):
+    """A terminal zero-fill response is not a successful entry."""
+    return str(value(order, 'status', '')) in TERMINAL and float(value(order, 'filled_qty', 0) or 0) == 0
+
+
 class PaperExecution:
     def __init__(self, trading, journal):
         self.trading, self.journal = trading, journal
