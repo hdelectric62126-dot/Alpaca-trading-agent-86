@@ -17,7 +17,7 @@ class RecoveryTests(unittest.TestCase):
         self.now = datetime(2026, 12, 18, 14, 0, tzinfo=timezone.utc)
         self.regime = RegimeSnapshot("bull_trend", "bullish", "low", 1.0, 0.1, 0.0005, 2)
         self.engine = AdvancedDecisionEngine(self.store, take_profit_pct=0.0045,
-                                             stop_loss_pct=0.005)
+                                             stop_loss_pct=0.005, verified_calibration=True)
         self.features = {
             "signal_score": 100, "dip_pct": 0.005, "rsi": 40,
             "momentum_pct": 0.004, "relative_volume": 1.6,
@@ -36,7 +36,7 @@ class RecoveryTests(unittest.TestCase):
     def tearDown(self):
         self.journal.close()
 
-    def sample(self, count, outcome, strategy="momentum", age_days=1):
+    def sample(self, count, outcome, strategy="momentum", age_days=1, verified=True):
         for i in range(count):
             row_id = self.store.record_opportunity(
                 symbol=f"{strategy}{i}", decision="ADVANCED_BLOCK",
@@ -45,8 +45,8 @@ class RecoveryTests(unittest.TestCase):
                 features=self.features, now=self.now - timedelta(days=age_days, minutes=i),
                 dedupe_seconds=0)
             self.journal.connection.execute(
-                "UPDATE advanced_opportunities SET outcome_30m_pct=? WHERE id=?",
-                (outcome, row_id))
+                "UPDATE advanced_opportunities SET outcome_30m_pct=?, outcome_30m_verified=? WHERE id=?",
+                (outcome, int(verified), row_id))
         self.journal.connection.commit()
 
     def decision(self, recovery=True, portfolio=True):
@@ -69,13 +69,21 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(self.store.rolling_trade_health()["negative"])
 
     def test_production_recovery_requires_timestamp_verified_observations(self):
-        self.engine.verified_calibration = True
-        self.sample(50, 0.6)
+        self.sample(50, 0.6, verified=False)
         self.assertFalse(self.decision().allowed)
         self.journal.connection.execute(
             "UPDATE advanced_opportunities SET outcome_30m_verified=1")
         self.journal.connection.commit()
         self.assertTrue(self.decision().recovery_probe)
+
+    def test_recent_verified_cohort_can_recover_despite_old_negative_calibration(self):
+        self.sample(200, -0.6, age_days=30)
+        self.sample(50, 0.6)
+        self.assertLess(self.store.calibration("momentum", self.regime.name, verified_only=True)["expectancy_pct"], 0)
+        result = self.decision()
+        self.assertTrue(result.allowed and result.recovery_probe, result.reason)
+        self.assertEqual(result.calibration_sample, 50)
+        self.assertFalse(self.decision(recovery=False).allowed)
 
     def test_stale_or_insufficient_sample_cannot_unlock(self):
         self.sample(70, 0.6, age_days=30)
