@@ -64,7 +64,10 @@ class LevelOneQuoteAgent:
         if timestamp is None:
             return QuoteMetrics(symbol, False, "quote timestamp missing", bid, ask, mid, spread_bps, None, feed)
         if isinstance(timestamp, str):
-            timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            try:
+                timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError:
+                return QuoteMetrics(symbol, False, "malformed quote timestamp", bid, ask, mid, spread_bps, None, feed)
         if not isinstance(timestamp, datetime) or timestamp.tzinfo is None or timestamp.utcoffset() is None:
             return QuoteMetrics(symbol, False, "quote timestamp has no timezone", bid, ask, mid, spread_bps, None, feed)
         timestamp = timestamp.astimezone(timezone.utc)
@@ -92,29 +95,54 @@ class LevelOneQuoteAgent:
         if self.fallback_feed is not None and self.fallback_feed != self.feed:
             feeds.append(self.fallback_feed)
 
-        quotes = None
-        used_feed = None
-        last_exc = None
+        result = {}
+        remaining = normalized
         for feed in feeds:
-            request = StockLatestQuoteRequest(
-                symbol_or_symbols=normalized,
-                feed=feed,
-            )
+            if not remaining:
+                break
+            request = StockLatestQuoteRequest(symbol_or_symbols=remaining, feed=feed)
             try:
                 quotes = self.client.get_stock_latest_quote(request)
-                used_feed = self._feed_name(feed)
-                break
+                if not hasattr(quotes, "get"):
+                    raise ValueError("invalid quote response")
             except Exception as exc:
-                last_exc = exc
+                for symbol in remaining:
+                    if symbol not in result:
+                        result[symbol] = QuoteMetrics(symbol, False,
+                            "level-1 quote request failed: " + type(exc).__name__,
+                            None, None, None, None, None, self._feed_name(feed))
+                continue
+            for symbol in remaining:
+                checked = self._validate(symbol, quotes.get(symbol), now, feed=self._feed_name(feed))
+                result[symbol] = checked
+            # A successful SIP request may contain missing/stale individual names.
+            # Preserve valid consolidated quotes and retry only unavailable names.
+            remaining = [symbol for symbol in remaining if not result[symbol].available]
+        return result
 
-        if quotes is None:
-            reason = "level-1 quote request failed: " + type(last_exc).__name__
-            return {
-                symbol: QuoteMetrics(symbol, False, reason, None, None, None, None, None, None)
-                for symbol in normalized
-            }
 
-        return {
-            symbol: self._validate(symbol, quotes.get(symbol), now, feed=used_feed)
-            for symbol in normalized
-        }
+def entry_quote_rejection(quote, reference_price, *, now, max_age_seconds,
+                          max_spread_bps, max_dislocation_pct, extended=False):
+    """Same entry constraints at initial check and immediately before qualification."""
+    if quote is None or not quote.available:
+        return quote.reason if quote is not None else "quote missing"
+    stamp = quote.timestamp
+    if not isinstance(stamp, datetime) or stamp.tzinfo is None or stamp.utcoffset() is None:
+        return "quote timestamp unavailable"
+    age = (now - stamp).total_seconds()
+    if not -5 <= age <= max_age_seconds:
+        return "quote no longer fresh"
+    feed = str(quote.feed or "").lower()
+    if feed not in ({"sip", "iex", "boats"} if extended else {"sip", "iex"}):
+        return "quote feed not executable"
+    if not all(_finite(v) and float(v) > 0 for v in (quote.bid, quote.ask, quote.mid, reference_price)) or quote.ask < quote.bid:
+        return "invalid executable prices"
+    if not _finite(quote.spread_bps) or quote.spread_bps < 0:
+        return "spread unavailable"
+    if (feed == "sip" or extended) and quote.spread_bps > max_spread_bps:
+        return f"{feed} spread {quote.spread_bps:.2f}bps exceeds {max_spread_bps:.1f}bps"
+    reference = quote.mid if feed == "sip" else quote.ask
+    dislocation = abs(float(reference) / float(reference_price) - 1.0)
+    if dislocation > max_dislocation_pct:
+        return f"{feed} quote reference differs {dislocation*100:.2f}% from last completed bar"
+    return None
