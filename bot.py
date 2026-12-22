@@ -32,7 +32,7 @@ from trade_gate import assess_market_regime, build_technical_plan
 from research_gate import ResearchGate
 from decision_intelligence import DecisionIntelligenceAgent
 from intraday_intelligence import IntradayContextAgent
-from quote_intelligence import LevelOneQuoteAgent, entry_quote_rejection
+from quote_intelligence import LevelOneQuoteAgent, entry_quote_rejection, prefilter_entry_quotes
 from market_sessions import ExtendedSessionCalendar, asset_eligible, day_start
 from universe import DEFAULT_UNIVERSE, liquid_watchlist
 from advanced_system import (
@@ -161,7 +161,7 @@ decision_intelligence = DecisionIntelligenceAgent(
     strict_value_screen=FUNDAMENTAL_GATE_STRICT,
     max_chase_pct=MAX_DAILY_CHASE_PCT,
 )
-intraday_context = IntradayContextAgent(data, cache_seconds=INTRADAY_CONTEXT_CACHE_SECONDS)
+intraday_context = IntradayContextAgent(data, cache_seconds=INTRADAY_CONTEXT_CACHE_SECONDS, max_age_seconds=MAX_BAR_AGE_SECONDS)
 quote_agent = LevelOneQuoteAgent(data, max_age_seconds=MAX_QUOTE_AGE_SECONDS)
 advanced_store = AdvancedFeatureStore(journal.connection)
 advanced_regime_classifier = MarketRegimeClassifier()
@@ -477,33 +477,34 @@ def run_cycle():
     pos = positions()
     orders = open_orders()
     scan_symbols = [*pos, *SYMBOLS, *MARKET_BENCHMARKS]
-    if session is None:
-        snapshot = market_data_agent.fetch(scan_symbols, held_symbols=pos)
+    feed, feed_reason = market_data_agent.select_feed(MARKET_BENCHMARKS, session=session)
+    if session is not None and session.name == 'overnight':
+        # Probe entitlement/freshness before requesting the entire universe.
+        probe = market_data_agent.fetch([*pos, *MARKET_BENCHMARKS], held_symbols=pos, session=session, feed=feed)
+        snapshot = (market_data_agent.fetch(scan_symbols, held_symbols=pos, session=session, feed=feed)
+                    if probe.bars else probe)
     else:
-        # BOATS historical bars must be genuinely current. Free/delayed data never qualifies an order.
-        # Premarket/postmarket use verified SIP where available and then fresh IEX.
-        feed = DataFeed.BOATS if session.name == 'overnight' else DataFeed.IEX
-        if session.name == 'overnight':
-            # Probe entitlement/freshness with a tiny request before spending bandwidth on 144 symbols.
-            probe = market_data_agent.fetch([*pos, *MARKET_BENCHMARKS], held_symbols=pos, session=session, feed=feed)
-            snapshot = (market_data_agent.fetch(scan_symbols, held_symbols=pos, session=session, feed=feed)
-                        if probe.bars else probe)
-        else:
+        snapshot = market_data_agent.fetch(scan_symbols, held_symbols=pos, session=session, feed=feed)
+        if feed == DataFeed.SIP and not snapshot.bars:
+            feed, feed_reason = market_data_agent.record_feed_failure(session=session)
             snapshot = market_data_agent.fetch(scan_symbols, held_symbols=pos, session=session, feed=feed)
-        if not snapshot.bars and session.name != 'overnight':
-            feed = DataFeed.SIP
-            snapshot = market_data_agent.fetch(scan_symbols, held_symbols=pos, session=session, feed=feed)
-        if session.name == 'overnight' and not snapshot.bars:
-            # Read-only indicative price research; never feed these quotes to execution.
-            indicative = LevelOneQuoteAgent(data, feed=DataFeed.OVERNIGHT, fallback_feed=None)
-            observed = indicative.fetch(RESEARCH_CORE)
-            print(f'[OVERNIGHT RESEARCH] indicative_quotes={sum(q.available for q in observed.values())}/{len(observed)}; verified BOATS bars unavailable; orders paused')
+    if session is not None and session.name == 'overnight' and not snapshot.bars:
+        # Indicative prices are for research only.
+        indicative = LevelOneQuoteAgent(data, feed=DataFeed.OVERNIGHT, fallback_feed=None)
+        observed = indicative.fetch(RESEARCH_CORE)
+        print(f'[OVERNIGHT RESEARCH] indicative_quotes={sum(q.available for q in observed.values())}/{len(observed)}; verified BOATS bars unavailable; orders paused')
+    print(f'[MARKET FEED] feed={feed.value} reason={feed_reason}')
+    # Single source of truth per cycle; no mixing consolidated and IEX data.
+    cycle_quote_agent = LevelOneQuoteAgent(data, max_age_seconds=MAX_QUOTE_AGE_SECONDS,
+                                         feed=feed, fallback_feed=None)
     eligible_symbols = liquid_watchlist(snapshot.bars, SYMBOLS, maximum=40)
     print(f'[UNIVERSE] scanned={len(set(SYMBOLS))} liquid_candidates={len(eligible_symbols)}')
     bars_by_symbol = snapshot.bars
     advanced_regime = advanced_regime_classifier.classify(
         bars_by_symbol, MARKET_BENCHMARKS
     )
+    if feed == DataFeed.SIP:
+        advanced_regime = replace(advanced_regime, name=advanced_regime.name + ":sip")
     if session is not None:
         advanced_regime = replace(advanced_regime, name=session.prefix + advanced_regime.name)
     if ADVANCED_SYSTEM_ENABLED:
@@ -518,7 +519,7 @@ def run_cycle():
             if symbol in current_prices and isinstance(bars.index, pd.DatetimeIndex)
             and bars.index.tz is not None
         }
-        resolved_updates = advanced_store.update_counterfactuals(current_prices, price_times=price_times, session=session, regular_only=session is None)
+        resolved_updates = advanced_store.update_counterfactuals(current_prices, price_times=price_times, session=session, regular_only=session is None, price_feed=feed.value)
         print(
             f"[ADVANCED REGIME] {advanced_regime.name} trend={advanced_regime.trend} "
             f"vol={advanced_regime.volatility} breadth={advanced_regime.breadth:.2f} "
@@ -590,6 +591,20 @@ def run_cycle():
             catalyst_map = {}
 
     ranked = scout.rank({s: b for s, b in bars_by_symbol.items() if s in eligible_symbols and s not in pos})
+    # Batch executable quotes before allocating the scarce full-review slots.
+    # Otherwise the same three technically attractive but unusable names can
+    # repeatedly starve valid alternatives and calibration collection.
+    quote_map = {}
+    quote_rejections = {}
+    if LEVEL1_QUOTES_ENABLED and ranked:
+        quote_map = cycle_quote_agent.fetch([item.symbol for item in ranked])
+        quote_rejections = prefilter_entry_quotes(ranked, quote_map,
+            now=datetime.now(timezone.utc), max_age_seconds=MAX_QUOTE_AGE_SECONDS,
+            max_spread_bps=MAX_SPREAD_BPS, max_dislocation_pct=MAX_QUOTE_DISLOCATION_PCT,
+            expected_feed=feed, extended=session is not None,
+            extra_check=(lambda quote: extended_quote_valid(quote, session)) if session else None)
+        print(f"[QUOTE PREFILTER] feed={feed.value} eligible={len(ranked)-len(quote_rejections)}/{len(ranked)} "
+              f"blocked={len(quote_rejections)} sample={list(quote_rejections.items())[:3]}")
     plan_cache = {}
     def technical_plan(item):
         if item.symbol not in plan_cache:
@@ -604,6 +619,8 @@ def run_cycle():
         return plan_cache[item.symbol]
 
     def precheck(item, strategy):
+        if item.symbol in quote_rejections:
+            return False, "level-1 quote: " + quote_rejections[item.symbol]
         try:
             plan = technical_plan(item)
         except (ValueError, TypeError) as exc:
@@ -617,6 +634,7 @@ def run_cycle():
         routed = advanced_router.route(
             ranked, bars_by_symbol, advanced_regime, catalysts=catalyst_map,
             quality_check=precheck,
+            recovery_calibration=PAPER_ONLY and advanced_store.rolling_trade_health()["negative"],
         )
         rejected_count = len(advanced_router.last_quality_rejections)
         print(f"[ROUTER QUALITY] {len(routed)} ranked candidates; {rejected_count} symbols with rejected specialist nominations")
@@ -625,12 +643,14 @@ def run_cycle():
             candidate.opportunity.symbol: candidate.strategy for candidate in routed
         }
     else:
-        candidates = scout.candidates(ranked)
+        candidates = scout.candidates([item for item in ranked if item.symbol not in quote_rejections])
         routed_strategy = {item.symbol: "dip_reversal" for item in candidates}
     selected = {item.symbol for item in candidates}
     for item in ranked:
         if item.symbol not in selected:
-            if ADVANCED_SYSTEM_ENABLED and item.symbol in advanced_router.last_quality_rejections:
+            if item.symbol in quote_rejections:
+                reason = "level-1 quote: " + quote_rejections[item.symbol]
+            elif ADVANCED_SYSTEM_ENABLED and item.symbol in advanced_router.last_quality_rejections:
                 reason = "router quality: " + "; ".join(advanced_router.last_quality_rejections[item.symbol])
             elif item.price > item.trigger_price:
                 reason = 'dip threshold not met'
@@ -645,6 +665,7 @@ def run_cycle():
                                  decision='REJECT', rejection_reason=reason)
             if ADVANCED_SYSTEM_ENABLED:
                 basic_features = build_feature_vector(item, regime=advanced_regime)
+                basic_features["bar_feed"] = feed.value
                 catalyst = catalyst_map.get(item.symbol, {})
                 basic_features["news_count"] = int(catalyst.get("count", 0) or 0)
                 basic_features["catalyst_risky"] = int(catalyst.get("risky_count", 0) or 0) > 0
@@ -674,11 +695,9 @@ def run_cycle():
             f"{item.symbol}:{routed_strategy.get(item.symbol, 'unknown')}"
             for item in candidates
         ))
-    quote_map = {}
     if LEVEL1_QUOTES_ENABLED and candidates:
-        quote_map = (extended_quote_agent(session) if session else quote_agent).fetch([item.symbol for item in candidates])
-        ready_quotes = sum(1 for quote in quote_map.values() if quote.available)
-        print(f"[LEVEL1 QUOTES] ready={ready_quotes}/{len(candidates)}")
+        # Recheck only selected names below; prefilter already fetched the batch.
+        print(f"[LEVEL1 QUOTES] selected={len(candidates)} feed={feed.value}")
     # Execute in rank order, rather than watchlist order.
     for item in candidates:
         quote = quote_map.get(item.symbol)
@@ -691,7 +710,7 @@ def run_cycle():
         if LEVEL1_QUOTES_ENABLED:
             reason = entry_quote_rejection(quote, item.price, now=datetime.now(timezone.utc),
                 max_age_seconds=MAX_QUOTE_AGE_SECONDS, max_spread_bps=MAX_SPREAD_BPS,
-                max_dislocation_pct=MAX_QUOTE_DISLOCATION_PCT, extended=session is not None)
+                max_dislocation_pct=MAX_QUOTE_DISLOCATION_PCT, extended=session is not None, expected_feed=feed)
             if reason:
                 journal.record_cycle(symbol=item.symbol, current_price=item.price,
                     market_data=bar_data(bars_by_symbol[item.symbol]), signal=item.signal,
@@ -734,7 +753,7 @@ def run_cycle():
             continue
         intraday = None
         if INTRADAY_CONTEXT_ENABLED:
-            intraday = intraday_context.fetch(item.symbol, **({"session": session, "feed": feed} if session else {}))
+            intraday = intraday_context.fetch(item.symbol, session=session, feed=feed)
             rvol_text = f"{intraday.relative_volume:.2f}x" if intraday.relative_volume is not None else "n/a"
             vwap_text = f"{intraday.vwap:.2f}" if intraday.vwap is not None else "n/a"
             print(f"[INTRADAY CONTEXT] {item.symbol} {'PASS' if intraday.allowed else 'BLOCK'} "
@@ -795,11 +814,11 @@ def run_cycle():
         # Research/technical checks may take seconds or longer. Refresh the executable
         # quote before computing costs and qualification; never use a stale first quote.
         if LEVEL1_QUOTES_ENABLED:
-            quote = (extended_quote_agent(session) if session else quote_agent).fetch([item.symbol]).get(item.symbol)
+            quote = cycle_quote_agent.fetch([item.symbol]).get(item.symbol)
             now = datetime.now(timezone.utc)
             reason = entry_quote_rejection(quote, item.price, now=now,
                 max_age_seconds=MAX_QUOTE_AGE_SECONDS, max_spread_bps=MAX_SPREAD_BPS,
-                max_dislocation_pct=MAX_QUOTE_DISLOCATION_PCT, extended=session is not None)
+                max_dislocation_pct=MAX_QUOTE_DISLOCATION_PCT, extended=session is not None, expected_feed=feed)
             if not reason and session is not None and not extended_quote_valid(quote, session):
                 reason = "extended session quote no longer eligible"
             if not reason and (now - bars_by_symbol[item.symbol].index[-1].to_pydatetime()).total_seconds() > MAX_BAR_AGE_SECONDS:
@@ -821,6 +840,7 @@ def run_cycle():
                 regime=advanced_regime,
                 quote=quote,
             )
+            features["bar_feed"] = feed.value
             portfolio_assessment = advanced_portfolio.assess(
                 item.symbol, pos, bars_by_symbol
             )
@@ -998,5 +1018,6 @@ def run():
 
 if __name__ == '__main__':
     run()
+
 
 

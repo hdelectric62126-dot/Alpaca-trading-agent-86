@@ -12,6 +12,7 @@ import time
 
 import pandas as pd
 from alpaca.data.enums import DataFeed
+from alpaca.common.enums import Sort
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 
@@ -101,7 +102,8 @@ def _resample(bars: pd.DataFrame, minutes: int) -> pd.DataFrame:
         "volume": "sum",
     })
     grouped = grouped.dropna(subset=["open", "high", "low", "close"])
-    return grouped
+    # A right-labeled interval closes only after its final minute completes.
+    return grouped.loc[grouped.index <= eastern.index[-1] + pd.Timedelta(minutes=1)]
 
 
 def _atr_pct(bars: pd.DataFrame, period: int = 14) -> float:
@@ -142,7 +144,7 @@ def _frame_metrics(bars: pd.DataFrame, name: str) -> FrameMetrics:
     )
 
 
-def build_intraday_report(minute_bars: pd.DataFrame) -> IntradayReport:
+def build_intraday_report(minute_bars: pd.DataFrame, *, session_start=None) -> IntradayReport:
     if minute_bars is None or len(minute_bars) < 60:
         return IntradayReport(
             False, False, "insufficient live data available: fewer than 60 one-minute bars",
@@ -162,8 +164,14 @@ def build_intraday_report(minute_bars: pd.DataFrame) -> IntradayReport:
             None, None, None, None, None, "unknown",
         )
 
-    volumes = one["volume"].astype(float)
-    typical = (one["high"] + one["low"] + one["close"]) / 3.0
+    # Indicators may use earlier sessions for warm-up; VWAP must not.
+    if session_start is None:
+        dates = one.index.tz_convert("America/New_York").date
+        current_session = one.loc[dates == dates[-1]]
+    else:
+        current_session = one.loc[one.index >= pd.Timestamp(session_start)]
+    volumes = current_session["volume"].astype(float)
+    typical = (current_session["high"] + current_session["low"] + current_session["close"]) / 3.0
     total_volume = float(volumes.sum())
     if total_volume <= 0:
         return IntradayReport(
@@ -203,10 +211,11 @@ def build_intraday_report(minute_bars: pd.DataFrame) -> IntradayReport:
 
 
 class IntradayContextAgent:
-    def __init__(self, client, *, cache_seconds: int = 180, timeout_days: int = 5):
+    def __init__(self, client, *, cache_seconds: int = 180, timeout_days: int = 5, max_age_seconds: int = 180):
         self.client = client
         self.cache_seconds = int(cache_seconds)
         self.timeout_days = int(timeout_days)
+        self.max_age_seconds = int(max_age_seconds)
         self._cache = {}
 
     def fetch(self, symbol: str, *, now=None, session=None, feed=None) -> IntradayReport:
@@ -214,10 +223,11 @@ class IntradayContextAgent:
         if now.tzinfo is None:
             raise ValueError("now must be timezone-aware")
         symbol = symbol.strip().upper()
-        cache_key = (symbol, session.start if session is not None else "regular", feed)
+        cache_key = (symbol, session.start if session is not None else pd.Timestamp(now).tz_convert("America/New_York").date(), feed)
         cached = self._cache.get(cache_key)
         mono = time.monotonic()
-        if cached and mono - cached[0] < self.cache_seconds:
+        if (cached and mono - cached[0] < self.cache_seconds and cached[2] is not None
+                and 0 <= (pd.Timestamp(now) - cached[2]).total_seconds() <= self.max_age_seconds):
             return cached[1]
 
         request = StockBarsRequest(
@@ -227,7 +237,9 @@ class IntradayContextAgent:
             end=now,
             feed=feed or (DataFeed.BOATS if session is not None and session.name == "overnight" else DataFeed.IEX),
             limit=5000,
+            sort=Sort.DESC,
         )
+        newest = None
         try:
             raw = self.client.get_stock_bars(request).df
             bars = _normalize(raw, symbol)
@@ -247,13 +259,21 @@ class IntradayContextAgent:
                 bars = bars.loc[mask & (bars.index < pd.Timestamp(now).floor('min'))]
                 if bars.empty or not session.contains(bars.index[-1].to_pydatetime()):
                     raise ValueError('no current extended session context')
-            report = build_intraday_report(bars)
+            if bars.empty:
+                raise ValueError('no completed bars in session')
+            newest = bars.index[-1]
+            if session is None and newest.tz_convert('America/New_York').date() != pd.Timestamp(now).tz_convert('America/New_York').date():
+                raise ValueError('no current regular session context')
+            if not 0 <= (pd.Timestamp(now) - newest).total_seconds() <= self.max_age_seconds:
+                raise ValueError('stale intraday bars')
+            report = build_intraday_report(bars, session_start=session.start if session is not None else None)
         except Exception as exc:
             report = IntradayReport(
                 False, False,
-                "insufficient live data available: intraday market data " + type(exc).__name__,
+                "insufficient live data available: intraday market data " + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__),
                 None, None, None, None, None, "unknown",
             )
-        self._cache[cache_key] = (mono, report)
+        self._cache[cache_key] = (mono, report, newest if report.available else None)
         return report
+
 
