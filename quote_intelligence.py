@@ -82,6 +82,7 @@ class LevelOneQuoteAgent:
         )
 
     def fetch(self, symbols, *, now=None):
+        fixed_now = now
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
@@ -112,8 +113,10 @@ class LevelOneQuoteAgent:
                             "level-1 quote request failed: " + type(exc).__name__,
                             None, None, None, None, None, self._feed_name(feed))
                 continue
+            # An API response can be newer than the request start time.
+            response_now = fixed_now or datetime.now(timezone.utc)
             for symbol in remaining:
-                checked = self._validate(symbol, quotes.get(symbol), now, feed=self._feed_name(feed))
+                checked = self._validate(symbol, quotes.get(symbol), response_now, feed=self._feed_name(feed))
                 result[symbol] = checked
             # A successful SIP request may contain missing/stale individual names.
             # Preserve valid consolidated quotes and retry only unavailable names.
@@ -122,7 +125,7 @@ class LevelOneQuoteAgent:
 
 
 def entry_quote_rejection(quote, reference_price, *, now, max_age_seconds,
-                          max_spread_bps, max_dislocation_pct, extended=False):
+                          max_spread_bps, max_dislocation_pct, extended=False, expected_feed=None):
     """Same entry constraints at initial check and immediately before qualification."""
     if quote is None or not quote.available:
         return quote.reason if quote is not None else "quote missing"
@@ -133,6 +136,8 @@ def entry_quote_rejection(quote, reference_price, *, now, max_age_seconds,
     if not -5 <= age <= max_age_seconds:
         return "quote no longer fresh"
     feed = str(quote.feed or "").lower()
+    if expected_feed is not None and feed != str(getattr(expected_feed, "value", expected_feed)).lower():
+        return "quote and completed bar feed mismatch"
     if feed not in ({"sip", "iex", "boats"} if extended else {"sip", "iex"}):
         return "quote feed not executable"
     if not all(_finite(v) and float(v) > 0 for v in (quote.bid, quote.ask, quote.mid, reference_price)) or quote.ask < quote.bid:
@@ -146,3 +151,22 @@ def entry_quote_rejection(quote, reference_price, *, now, max_age_seconds,
     if dislocation > max_dislocation_pct:
         return f"{feed} quote reference differs {dislocation*100:.2f}% from last completed bar"
     return None
+
+
+
+def prefilter_entry_quotes(opportunities, quotes, *, now, max_age_seconds,
+                           max_spread_bps, max_dislocation_pct, expected_feed,
+                           extended=False, extra_check=None):
+    """Return rejection reasons before the router limits full-review candidates."""
+    rejected = {}
+    for item in opportunities:
+        quote = quotes.get(item.symbol)
+        reason = entry_quote_rejection(quote, item.price, now=now,
+            max_age_seconds=max_age_seconds, max_spread_bps=max_spread_bps,
+            max_dislocation_pct=max_dislocation_pct, extended=extended,
+            expected_feed=expected_feed)
+        if not reason and extra_check is not None and not extra_check(quote):
+            reason = "extended session quote not eligible"
+        if reason:
+            rejected[item.symbol] = reason
+    return rejected

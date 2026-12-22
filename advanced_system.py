@@ -207,7 +207,7 @@ class AdvancedFeatureStore:
         return int(cur.lastrowid)
 
     def update_counterfactuals(self, current_prices: dict[str, float], *, now=None,
-                               price_times=None, session=None, regular_only=False):
+                               price_times=None, session=None, regular_only=False, price_feed=None):
         """Observe only completed same-session prices within a three-minute horizon tolerance.
 
         No missing horizon is filled from a later scan. Existing unverified
@@ -240,6 +240,17 @@ class AdvancedFeatureStore:
                     updates["resolved_at"] = now.isoformat()
                 else:
                     value = current_prices.get(symbol)
+                    if price_feed is not None:
+                        # Preserve old IEX cohorts without mixing future SIP/BOATS observations.
+                        try:
+                            source = json.loads(row["features_json"]).get("bar_feed")
+                        except (ValueError, TypeError, AttributeError):
+                            source = None
+                        if source is None:
+                            source = ("sip" if row['regime'].endswith(':sip') else
+                                      "boats" if row['regime'].startswith('extended:overnight:') else "iex")
+                        if source != price_feed:
+                            value = None
                     price_at = (price_times or {}).get(symbol) if price_times is not None else now
                     if _finite(value) and float(value) > 0 and price_at is not None:
                         price_at = _utc_now(price_at)
@@ -528,7 +539,8 @@ class AdvancedOpportunityRouter:
         self.last_quality_rejections = {}
         self.ensemble = StrategyEnsemble()
 
-    def route(self, opportunities, bars_by_symbol, regime, catalysts=None, quality_check=None):
+    def route(self, opportunities, bars_by_symbol, regime, catalysts=None, quality_check=None, *,
+              recovery_calibration=False, now=None):
         catalysts = catalysts or {}
         self.last_quality_rejections = {}
         routed = []
@@ -536,7 +548,11 @@ class AdvancedOpportunityRouter:
         if self.calibration_store is not None:
             for name in ("dip_reversal", "mean_reversion", "momentum",
                          "breakout", "trend_following", "catalyst"):
-                evidence[name] = self.calibration_store.calibration(name, regime.name, verified_only=self.verified_calibration)
+                calibration_kwargs = {"verified_only": self.verified_calibration}
+                if recovery_calibration:
+                    calibration_kwargs.update(minimum=50, verified_only=True,
+                        since=(_utc_now(now)-timedelta(days=14)).isoformat())
+                evidence[name] = self.calibration_store.calibration(name, regime.name, **calibration_kwargs)
 
         def priority(vote):
             # Mature positive candidates first, then gather full-gate evidence
@@ -1081,5 +1097,6 @@ def build_feature_vector(
         if isinstance(value, float) and not math.isfinite(value):
             features[key] = None
     return features
+
 
 

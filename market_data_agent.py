@@ -25,6 +25,39 @@ class MarketDataAgent:
         self.client = client
         self.lookback = lookback
         self.max_age_seconds = max_age_seconds
+        self._feed_cache = {}
+
+    def select_feed(self, benchmarks, *, now=None, session=None, retry_seconds=900):
+        """Probe consolidated *current* bars once per interval, not once per stock.
+
+        No subscription is purchased. Use one feed for the entire scan and its
+        execution quote; delayed SIP and indicative overnight data are never
+        selected. BOATS is a separate overnight session.
+        """
+        if session is not None and session.name == 'overnight':
+            return DataFeed.BOATS, 'overnight executable feed'
+        key = session.name if session is not None else 'regular'
+        mono = time.monotonic()
+        cached = self._feed_cache.get(key)
+        if cached and mono < cached[0]:
+            return cached[1], cached[2]
+        benchmarks = list(dict.fromkeys(benchmarks))
+        if benchmarks:
+            probe = self.fetch(benchmarks, now=now, session=session, feed=DataFeed.SIP)
+            if probe.transport_ok and all(symbol in probe.bars for symbol in benchmarks):
+                feed, reason = DataFeed.SIP, 'consolidated fresh bars verified'
+            else:
+                feed, reason = DataFeed.IEX, 'current SIP unavailable; IEX only'
+        else:
+            feed, reason = DataFeed.IEX, 'no benchmark to verify SIP'
+        self._feed_cache[key] = (mono + retry_seconds, feed, reason)
+        return feed, reason
+
+    def record_feed_failure(self, *, session=None, retry_seconds=900):
+        key = session.name if session is not None else 'regular'
+        reason = 'SIP scan unavailable; IEX only'
+        self._feed_cache[key] = (time.monotonic() + retry_seconds, DataFeed.IEX, reason)
+        return DataFeed.IEX, reason
 
     def clean(self, bars, symbol, now, *, minimum_bars, session=None):
         if bars is None or bars.empty:
@@ -112,4 +145,5 @@ class MarketDataAgent:
                         snapshot.rejected[symbol] = str(exc)
         snapshot.elapsed_seconds = round(time.monotonic()-started, 4)
         return snapshot
+
 
