@@ -16,6 +16,7 @@ class MarketSnapshot:
     request_count: int = 0
     elapsed_seconds: float = 0.0
     transport_ok: bool = True
+    skipped: tuple = ()
 
 
 class MarketDataAgent:
@@ -101,6 +102,32 @@ class MarketDataAgent:
                 or (numeric.low > numeric[['open', 'close', 'high']].min(axis=1)).any()):
             raise ValueError('inconsistent high/low prices')
         return bars
+
+    def fetch_for_cycle(self, symbols, *, benchmarks, held_symbols=(), now=None,
+                        session=None, feed=DataFeed.IEX):
+        """Probe extended-session benchmarks before spending requests on the universe.
+
+        Held positions are always included in the probe for exit management.
+        An incomplete probe can never authorize new extended-session entries.
+        Regular-session scans keep the existing behavior.
+        """
+        if session is None:
+            return self.fetch(symbols, held_symbols=held_symbols, now=now,
+                              session=session, feed=feed)
+        now = now or datetime.now(timezone.utc)
+        symbols = list(dict.fromkeys(symbols))
+        benchmarks = list(dict.fromkeys(benchmarks))
+        probe_symbols = list(dict.fromkeys([*held_symbols, *benchmarks]))
+        probe = self.fetch(probe_symbols, held_symbols=held_symbols, now=now,
+                           session=session, feed=feed)
+        if benchmarks and probe.transport_ok and all(s in probe.bars for s in benchmarks):
+            snapshot = self.fetch(symbols, held_symbols=held_symbols, now=now,
+                                  session=session, feed=feed)
+            snapshot.request_count += probe.request_count
+            snapshot.elapsed_seconds += probe.elapsed_seconds
+            return snapshot
+        probe.skipped = tuple(s for s in symbols if s not in probe_symbols)
+        return probe
 
     def fetch(self, symbols, *, held_symbols=(), now=None, session=None, feed=DataFeed.IEX):
         now = now or datetime.now(timezone.utc)
