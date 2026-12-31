@@ -33,7 +33,7 @@ from research_gate import ResearchGate
 from decision_intelligence import DecisionIntelligenceAgent
 from intraday_intelligence import IntradayContextAgent
 from quote_intelligence import LevelOneQuoteAgent, entry_quote_rejection, prefilter_entry_quotes
-from market_sessions import ExtendedSessionCalendar, asset_eligible, day_start
+from market_sessions import ET, ExtendedSessionCalendar, asset_eligible, day_start
 from universe import DEFAULT_UNIVERSE, liquid_watchlist
 from advanced_system import (
     AdvancedDecisionEngine,
@@ -192,6 +192,8 @@ research_lab = ChampionChallengerLab(
 )
 _clock_degraded = False
 _verified_open_until = None
+_last_challenger_day = None
+_last_challenger_attempt = None
 
 
 def market_is_open():
@@ -281,8 +283,36 @@ def historical_hour_bars(symbol):
     return bars
 
 
+def run_challenger_lab_once(now=None):
+    """Evaluate existing verified opportunities once per Eastern date.
+
+    Extended mode can be active even when its data is unusable. Do not wait
+    for a completely closed session to run the lightweight, shadow-only lab.
+    Never change trading rules or submit orders; throttle failed attempts.
+    """
+    global _last_challenger_day, _last_challenger_attempt
+    now = now or datetime.now(timezone.utc)
+    if not ADVANCED_SYSTEM_ENABLED or _clock_degraded:
+        return False
+    day = now.astimezone(ET).date()
+    if _last_challenger_day == day:
+        return False
+    if _last_challenger_attempt is not None and (now - _last_challenger_attempt).total_seconds() < 900:
+        return False
+    _last_challenger_attempt = now
+    try:
+        report = research_lab.run(now=now)
+        ChampionChallengerLab.log_summary(report)
+    except Exception as exc:
+        print(f'[RESEARCH LAB] shadow evaluation unavailable: {type(exc).__name__}; retry after 15m')
+        return False
+    _last_challenger_day = day
+    return True
+
+
 def run_after_hours_learning():
     print("[AFTER HOURS] Market closed; starting knowledge-only historical research.")
+    run_challenger_lab_once()
     bars_by_symbol = {}
     # Keep the heavyweight historical run bounded; the live scanner ranks the expanded universe.
     pool = SYMBOLS or list(RESEARCH_CORE)
@@ -304,9 +334,6 @@ def run_after_hours_learning():
     )
     report = after_hours_agent.run(bars_by_symbol, current)
     AfterHoursLearningAgent.log_summary(report)
-    if ADVANCED_SYSTEM_ENABLED:
-        lab_report = research_lab.run()
-        ChampionChallengerLab.log_summary(lab_report)
 
 
 def extended_limit_price(quote, side):
@@ -478,16 +505,14 @@ def run_cycle():
     orders = open_orders()
     scan_symbols = [*pos, *SYMBOLS, *MARKET_BENCHMARKS]
     feed, feed_reason = market_data_agent.select_feed(MARKET_BENCHMARKS, session=session)
-    if session is not None and session.name == 'overnight':
-        # Probe entitlement/freshness before requesting the entire universe.
-        probe = market_data_agent.fetch([*pos, *MARKET_BENCHMARKS], held_symbols=pos, session=session, feed=feed)
-        snapshot = (market_data_agent.fetch(scan_symbols, held_symbols=pos, session=session, feed=feed)
-                    if probe.bars else probe)
-    else:
-        snapshot = market_data_agent.fetch(scan_symbols, held_symbols=pos, session=session, feed=feed)
-        if feed == DataFeed.SIP and not snapshot.bars:
-            feed, feed_reason = market_data_agent.record_feed_failure(session=session)
-            snapshot = market_data_agent.fetch(scan_symbols, held_symbols=pos, session=session, feed=feed)
+    snapshot = market_data_agent.fetch_for_cycle(scan_symbols, benchmarks=MARKET_BENCHMARKS,
+                       held_symbols=pos, session=session, feed=feed)
+    if feed == DataFeed.SIP and not snapshot.bars:
+        feed, feed_reason = market_data_agent.record_feed_failure(session=session)
+        snapshot = market_data_agent.fetch_for_cycle(scan_symbols, benchmarks=MARKET_BENCHMARKS,
+                           held_symbols=pos, session=session, feed=feed)
+    if snapshot.skipped:
+        print(f'[EXTENDED DATA] benchmark probe incomplete; skipped {len(snapshot.skipped)} non-held symbols')
     if session is not None and session.name == 'overnight' and not snapshot.bars:
         # Indicative prices are for research only.
         indicative = LevelOneQuoteAgent(data, feed=DataFeed.OVERNIGHT, fallback_feed=None)
@@ -539,7 +564,7 @@ def run_cycle():
         if symbol in pos or symbol in MARKET_BENCHMARKS:
             print(f'[DATA QUALITY] {symbol}: {reason}')
     if session is not None and snapshot.rejected:
-        print(f'[EXTENDED DATA] rejected={len(snapshot.rejected)} of {len(set(scan_symbols))}; no stale data used')
+        print(f'[EXTENDED DATA] rejected={len(snapshot.rejected)} of {len(set(scan_symbols))-len(snapshot.skipped)} probed; skipped={len(snapshot.skipped)}; no stale data used')
     # Daily limits and entry failures must never bypass position protection.
     exits_healthy = manage_positions(pos, bars_by_symbol, orders, **({"session": session} if session else {}))
     if _clock_degraded or not guardian.entry_allowed() or not exits_healthy:
@@ -548,6 +573,10 @@ def run_cycle():
     pnl = account_daily_pnl()
     if session is not None and (not ADVANCED_SYSTEM_ENABLED or not snapshot.transport_ok or not all(s in bars_by_symbol for s in MARKET_BENCHMARKS)):
         print("[EXTENDED GUARD] advanced evidence and fresh complete benchmark data required")
+        # No new risk is permitted; use the regular-close data for the small
+        # shadow-only calibration summary instead of starving research on 24/5.
+        if session.name == 'after_hours' and reconciled and not pos and not orders and not execution.pending():
+            run_challenger_lab_once()
         return True
     if not reconciled or execution.pending():
         print('[ENTRY GUARD] unresolved orders; entries paused')
