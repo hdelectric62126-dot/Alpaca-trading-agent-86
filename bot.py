@@ -17,6 +17,7 @@ from alpaca.data.enums import DataFeed
 
 from strategy import score_signal
 from execution import PaperExecution, terminal_without_fill
+from paper_order_audit import PaperOrderAudit
 from guardian_agent import GuardianAgent
 from market_data_agent import MarketDataAgent
 from dashboard_feed import start_dashboard_feed
@@ -1017,9 +1018,11 @@ def run():
     print('[PAPER RECOVERY] enabled: fresh positive calibration, flat portfolio, $5 cap, one durable entry attempt per session; normal risk limits retained')
     print('[AGENT TEAM] Scout, Market Regime, Technical Quality Gate, Multi-Timeframe Intraday Context, Daily Technical Intelligence, SEC Fundamental Scanner, Quant Screen, Strategy Ensemble, Probability Calibration, Meta Decision, Portfolio Correlation Risk, Counterfactual Tracker, Champion-Challenger Lab, Trusted Research, Execution, Risk, Exit, Performance, After-Hours Research, Data Quality, Guardian, Research Validation')
     last_summary_date = last_after_hours_date = None
+    broker_audit = PaperOrderAudit(trading)
     while True:
         try:
             opened = run_cycle()
+            broker_audit.check(datetime.now(timezone.utc), time.monotonic())
             publish_runtime(journal.path, phase='market_open' if opened is True else ('market_closed' if opened is False else 'clock_unavailable'))
             if opened is False:
                 account_equity()

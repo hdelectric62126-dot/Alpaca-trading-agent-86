@@ -52,7 +52,7 @@ class TeamIntegrationTests(unittest.TestCase):
             self.assertIsNone(bot.market_is_open())
 
     def test_unknown_clock_does_not_start_research(self):
-        with patch.object(bot, 'account_equity', return_value=100), \
+        with patch.object(bot, 'PaperOrderAudit'), patch.object(bot, 'account_equity', return_value=100), \
              patch.object(bot, 'run_cycle', return_value=None), patch.object(bot, 'guardian'), \
              patch.object(bot, 'run_after_hours_learning') as research, \
              patch.object(bot.time, 'sleep', side_effect=KeyboardInterrupt):

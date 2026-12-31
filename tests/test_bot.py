@@ -23,7 +23,7 @@ class BotTests(unittest.TestCase):
             self.assertEqual(bot.account_daily_pnl(), 5.50)
 
     def test_run_does_not_recalculate_pnl_from_startup_equity(self):
-        with patch.object(bot, "account_equity", return_value=100.0) as account_equity, \
+        with patch.object(bot, "PaperOrderAudit"), patch.object(bot, "account_equity", return_value=100.0) as account_equity, \
                 patch.object(bot, "account_daily_pnl", return_value=0.0) as daily_pnl, \
                 patch.object(bot, "market_is_open", return_value=True), \
                 patch.object(bot, "daily_summary"), \
